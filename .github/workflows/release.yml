@@ -1,0 +1,56 @@
+# Publishes a Foundry-installable release whenever a version tag (v0.2.0, v0.3.1, ...) is pushed.
+#
+# To release:  bump "version" in module.json, commit, then
+#   git tag v<version> && git push origin v<version>
+#
+# Foundry installs from:
+#   https://github.com/<owner>/pf2e-vizier/releases/latest/download/module.json
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Get the tagged source
+        # This repository uses SHA-256 object IDs, which a normal git checkout may not
+        # handle, so download the tagged source as an archive instead.
+        run: |
+          mkdir src
+          gh api "repos/$REPO/tarball/$TAG" > src.tar.gz
+          tar -xzf src.tar.gz -C src --strip-components=1
+          ls src
+
+      - name: Check the version matches the tag
+        working-directory: src
+        run: |
+          VERSION=$(jq -r .version module.json)
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "::error::module.json says version $VERSION but the tag is $TAG. Bump the version in module.json, commit, and tag again."
+            exit 1
+          fi
+
+      - name: Build module.zip and the release manifest
+        working-directory: src
+        run: |
+          # The released manifest points "download" at this exact version's zip,
+          # so Foundry installs the version it read about.
+          jq --arg url "https://github.com/$REPO/releases/download/$TAG/module.zip" '.download = $url' module.json > ../module.json
+          cp ../module.json module.json
+          FILES="module.json scripts styles README.md"
+          [ -f LICENSE ] && FILES="$FILES LICENSE"
+          zip -r ../module.zip $FILES
+
+      - name: Publish the release
+        run: gh release create "$TAG" module.json module.zip --repo "$REPO" --title "$TAG" --generate-notes

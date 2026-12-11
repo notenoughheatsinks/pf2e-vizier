@@ -59,6 +59,14 @@ The Forge (or any Foundry host) installs from a manifest URL, which must be publ
 
 While the repo is private, The Forge can't download it. Test locally by copying this folder into `Data/modules/pf2e-vizier/`, or make the repo public when you're ready.
 
+## Releasing a new version
+
+A GitHub Actions workflow (`.github/workflows/release.yml`) builds and publishes the release:
+
+1. Bump `version` in `module.json` (for example to `0.2.1`) and commit.
+2. Tag and push: `git tag v0.2.1 && git push origin main v0.2.1`
+3. The workflow checks that the tag matches the version, builds `module.zip`, and publishes a release with `module.json` and `module.zip` attached. In Foundry, **Check for Updates** then finds the new version.
+
 ## Also in this repo
 
 `macros/` holds the **Mob Routine** macros (Setup and Run): per-creature routines that roll Strikes with the multiple attack penalty and damage, and post ability cards.
