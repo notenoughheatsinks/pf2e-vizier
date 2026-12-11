@@ -26,6 +26,12 @@ If a planned target is down or gone when its step comes up, the run pauses. Targ
 
 Roll dialogs are skipped during a run, whatever your PF2e dialog settings.
 
+**Targets:** each step starts by clearing your targets, then targets exactly the creature that step is aimed at, so no roll, chat card or other module uses a target left over from an earlier step. When a step pauses for a new target, your targets are cleared so your next pick is deliberate, and the run clears them when it ends. A Strike or maneuver with no planned target pauses and asks, instead of using whatever happens to be targeted.
+
+**Pacing:** Vizier waits 3 seconds between actions (setting: **Pause between actions**), and between creatures in a mob turn.
+
+**PF2e Workbench:** if Workbench's *Autoroll damage for strikes that hit* is on for the GM, Vizier leaves damage to Workbench instead of rolling it twice.
+
 ## Mob Routine: the same turn, every turn (new in 0.3)
 
 For minions you don't need Claude for. The module includes a **Vizier Macros** compendium; drag these onto your hotbar or Stream Deck:
@@ -79,7 +85,7 @@ In settings you can switch to "Everything" to also send exact PC HP, AC, saves a
 - **Model**: Sonnet (recommended), Haiku (fastest and cheapest) or Opus (strongest). Sonnet 5.5 and Opus 5.5 don't accept a forced tool call, so Vizier asks them with `tool_choice: auto` and a strict tool schema instead; Haiku gets the forced call.
 - **What monsters know**: "observed" or "everything".
 - **Table guidance**: your house style, sent with every request.
-- **Open on hostile NPC turns**, **Ask automatically on major changes** (off by default), **Roll damage automatically on hits** (on by default) and **Include recent public chat**.
+- **Open on hostile NPC turns**, **Ask automatically on major changes** (off by default), **Roll damage automatically on hits** (on by default; skipped when PF2e Workbench auto-rolls Strike damage), **Pause between actions** (3 seconds by default) and **Include recent public chat**.
 
 ## Installing
 
