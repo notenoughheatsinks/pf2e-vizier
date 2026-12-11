@@ -1,26 +1,48 @@
-# PF2e Monster Advisor
+# PF2e Vizier: Monster Advisor
 
-A GM-only window for Foundry VTT (v13–v14, PF2e) that asks Claude to suggest a monster's turn. Version 0.1.1, the "Advisor" stage: it suggests a turn, and you carry it out.
+A GM-only window for Foundry VTT (v13–v14, PF2e) that asks Claude to suggest a monster's turn. Version 0.2: it suggests a turn, and you carry it out.
 
 ## What it does
 
-- Opens automatically when a hostile NPC's turn starts (or press **Alt+M**, or run `game.monsterAdvisor.open()` in a macro).
-- Saves a snapshot of the creature's situation every time it acts. On its next turn, the window shows **what changed**: damage taken, new conditions, PCs who moved, went down or appeared, and allies lost. Major changes are flagged.
-- **Same plan** reuses last turn's plan with no Claude call, for when little has changed.
-- **Ask Claude** sends the creature's real options (Strikes, actions, reactions, spells), what it can see, your notes, its plan from last turn and the list of changes. Claude replies with a numbered plan, a reaction to hold, its reasoning, an alternative, a morale state and a line of narration.
-- **Whisper to me** posts the plan to chat for you only. **Post narration** posts the narration publicly, as you, so a monster's name the players don't know yet isn't revealed.
+- Opens automatically when a hostile NPC's turn starts. You can also press **Alt+M**, or run `game.monsterAdvisor.open()` in a macro.
+- Saves a snapshot of the board when each monster's turn **ends**, whether or not you asked Claude for that turn. On the monster's next turn, the window shows **what changed since then**: damage, conditions, PCs who moved, entered or left its reach, dropped, or vanished from sight. Important changes are flagged.
+- **Same plan** reuses last turn's plan with no Claude call. It's turned off, with the reason shown, when something important changed, the action count is different, or a PC that plan targeted is down or gone.
+- **Ask Claude** sends the creature's real options, what it can perceive, your notes, last turn's plan and the list of changes. Claude replies with a numbered plan, a reaction to hold, its reasoning, an alternative, a morale state and a line of narration. Every field is checked before it's shown, and the window warns you if the plan uses more actions than the creature has.
+- **Whisper to me** posts the plan to you only. **Post narration** posts the narration publicly, under your name, so a monster's name the players don't know yet isn't revealed.
+- If you switch to another creature while Claude is thinking, the reply is still filed under the creature that asked, and you get a notice when it's ready.
 
-## Notes you can give it
+## Action counts
 
-- **Standing orders**: saved on the creature's world actor and shared by every copy. For example: "Fights to the death. Protects the Tar Root."
-- **Fight notes**: saved on the current combat and shared by every monster. For example: "The Exemplar resists fire. Spore Spray is recharging."
+These follow PF2e's condition rules:
+
+- **Stunned** with a duration means it can't act.
+- **Stunned N** overrides slowed.
+- **Paralyzed**, **petrified**, **unconscious** and **dying** mean it can't act.
+- **Quickened** adds one action that Claude must flag as limited to what its source allows.
+
+You can always change the action count yourself.
+
+## Notes you can give it (private to you)
+
+- **Standing orders**: shared by every copy of a creature. For example: "Fights to the death. Protects the Tar Root."
+- **Fight notes**: shared by every monster in this combat. For example: "The Exemplar resists fire. Spore Spray is recharging."
 - **This turn**: a one-off note for this turn only.
+
+## Privacy
+
+Orders, notes, plans and snapshots are stored **only in your browser** (Foundry client storage). They're never written to actors or the combat, so players' browsers never receive them. The last ten encounters are kept. The flip side: they don't follow you to a different browser or computer.
 
 ## What gets sent to Claude
 
-Only this creature's own statblock, plus what it can perceive: visible tokens, distances, health described in bands like "badly wounded", visible conditions, who acts next, and the last 12 public chat messages. Whispers and GM-only rolls are never sent. In settings you can switch to "Everything" to also send exact PC HP, AC, saves and resistances.
+- This creature's own statblock.
+- What it can perceive of **the combatants in the current encounter** (or tokens within 240 ft when there's no encounter): distance, health described in bands like "badly wounded", and visible conditions. Allies get the same level of detail.
+- Invisible, undetected and unnoticed PCs show as "unknown" for position and health. Hidden PCs get a rough distance.
+- Who acts next.
+- Up to 12 **public** chat messages **from this scene since the encounter began**. Whispers, blind rolls and GM rolls are never sent.
 
-## Settings (Configure Settings → PF2e Monster Advisor)
+In settings you can switch to "Everything" to also send exact PC HP, AC, saves and resistances.
+
+## Settings (Configure Settings → PF2e Vizier)
 
 - **Claude API key**: stored only in your browser, and hidden from players.
 - **Model**: Sonnet (recommended), Haiku (fastest and cheapest) or Opus (strongest).
@@ -28,20 +50,23 @@ Only this creature's own statblock, plus what it can perceive: visible tokens, d
 - **Table guidance**: your house style, sent with every request.
 - **Open on hostile NPC turns**, **Ask automatically on major changes** (off by default) and **Include recent public chat**.
 
-## Installing on The Forge
+## Installing
 
-The Forge installs custom modules from a manifest URL:
+The Forge (or any Foundry host) installs from a manifest URL, which must be publicly downloadable:
 
-1. Create a public GitHub repo named `pf2e-monster-advisor`.
-2. In `module.json`, replace `notenoughheatsinks` in the three URLs with your GitHub username.
-3. Make a release. Attach `module.json` and a `module.zip` of this folder, with `module.json` at the top level of the zip.
-4. In Foundry, go to **Install Module** and paste `https://github.com/<you>/pf2e-monster-advisor/releases/latest/download/module.json`.
+1. Make a GitHub release. Attach `module.json` and a `module.zip` with `module.json` at the top level of the zip.
+2. In Foundry, go to **Install Module** and paste `https://github.com/notenoughheatsinks/pf2e-vizier/releases/latest/download/module.json`.
 
-Or test it first in a local Foundry install by copying this folder into `Data/modules/`.
+While the repo is private, The Forge can't download it. Test locally by copying this folder into `Data/modules/pf2e-vizier/`, or make the repo public when you're ready.
 
-## Known limits (v0.1)
+## Also in this repo
 
-- It suggests; it doesn't move tokens or roll. The Mob Routine macro can do the rolling.
+`macros/` holds the **Mob Routine** macros (Setup and Run): per-creature routines that roll Strikes with the multiple attack penalty and damage, and post ability cards.
+
+## Known limits
+
+- It suggests; it doesn't move tokens or roll.
 - Recharge abilities and prepared spell slots aren't tracked. Add those to Fight notes or This turn.
-- It can't see walls or terrain. Mention cover, chokepoints and difficult terrain in notes.
-- Not yet tested in a live game. If something breaks, check the browser console (F12) for lines starting with `pf2e-monster-advisor`.
+- It can't see walls, terrain or special senses. Mention cover, chokepoints and senses in notes.
+- Turn-end snapshots are recorded only when the turn advances in the combat tracker on your client.
+- Not yet tested in a live game. If something breaks, check the browser console (F12) for lines starting with `pf2e-vizier`.

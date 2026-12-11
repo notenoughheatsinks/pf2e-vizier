@@ -38,3 +38,6 @@
 .pf2e-monster-advisor .ma-note { font-size: 0.85em; opacity: 0.8; }
 .pf2e-monster-advisor .ma-why, .pf2e-monster-advisor .ma-alt { font-size: 0.9em; margin: 4px 0; }
 .pf2e-monster-advisor .ma-narration { font-style: italic; border-left: 3px solid #6a3; margin: 6px 0; padding-left: 8px; }
+.pf2e-monster-advisor .ma-hint { font-size: 0.8em; opacity: 0.75; margin: 0; }
+.pf2e-monster-advisor .ma-buttons { flex-wrap: wrap; }
+.pf2e-monster-advisor .ma-buttons .ma-hint { flex-basis: 100%; }

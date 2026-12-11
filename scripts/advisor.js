@@ -1,7 +1,7 @@
-// PF2e Monster Advisor — GM-only popup that asks Claude to plan a monster's turn.
+// PF2e Vizier (Monster Advisor) — GM-only popup that asks Claude to plan a monster's turn.
 // Foundry VTT v13–v14, PF2e system 7+.
 
-const MODULE_ID = "pf2e-monster-advisor";
+const MODULE_ID = "pf2e-vizier";
 const API_URL = "https://api.anthropic.com/v1/messages";
 
 const MODELS = {
@@ -9,6 +9,8 @@ const MODELS = {
   "claude-haiku-5-5": "Claude Haiku 5.5 (fastest, cheapest)",
   "claude-opus-5-5": "Claude Opus 5.5 (strongest, slowest)",
 };
+
+const MORALE = ["press the attack", "fight cautiously", "fall back", "flee", "surrender"];
 
 const DEFAULT_GUIDANCE =
   "Play smart but fair. Cunning creatures focus fire, flank and use terrain; mindless or bestial ones are direct. " +
@@ -18,13 +20,14 @@ const SYSTEM_PROMPT = `You are the tactical mind of a monster in a Pathfinder Se
 
 Rules:
 - Spend exactly the number of actions you are given (fewer only if nothing useful remains). Count action costs exactly. The creature also has one reaction.
+- If you're told the creature is quickened, you may add one more action at the end, but only of a kind its quickened source allows; say so in that step's note.
 - Only use the Strikes, actions, spells and reactions listed for the creature, plus basic actions any creature has: Stride, Step, Interact, Take Cover, Seek, Recall Knowledge, Demoralize, Trip, Grapple, Shove, Escape, Ready, Delay (and Fly, Burrow, Climb or Swim only if it has that speed).
 - Multiple attack penalty: 2nd attack -5 (-4 agile), 3rd and later -10 (-8 agile). Actions with the attack trait count.
 - Distances are in feet. Melee needs the target within reach; move first if no one is in reach. Flanking needs an ally on the opposite side of the target.
 - Respect frequencies, spell uses and anything the GM says is recharging or used up.
 - Play to the creature's Intelligence and nature. GM standing orders and notes override your own judgement.
-- Use only what the creature could know. Don't assume hidden statistics that aren't given.
-- When "changes since last turn" are provided, start from the previous plan and adjust only what the changes call for. If nothing important changed, keep the plan and keep the reasoning to one sentence.
+- Use only what the creature could know. Don't assume hidden statistics that aren't given. "unknown" means the creature can't tell.
+- When "changes since my last turn" are provided, start from the previous plan and adjust only what the changes call for. If nothing important changed, keep the plan and keep the reasoning to one sentence.
 - In the narration, describe the creature the way the players see it, not by a name they may not know. No numbers.
 Answer only through the propose_turn tool.`;
 
@@ -41,7 +44,7 @@ const PROPOSE_TURN_TOOL = {
         items: {
           type: "object",
           properties: {
-            actions: { type: "integer", description: "Action cost; 0 for a free action." },
+            actions: { type: "integer", minimum: 0, maximum: 3, description: "Action cost; 0 for a free action." },
             what: { type: "string", description: "e.g. 'Stride', 'Strike: Corrosive Scythe', 'Spore Spray'." },
             target: { type: "string", description: "Target, area or destination." },
             note: { type: "string", description: "Short reminder: MAP, flanking, save DC, etc." },
@@ -52,7 +55,7 @@ const PROPOSE_TURN_TOOL = {
       reaction: { type: "string", description: "What it holds its reaction for, if anything." },
       reasoning: { type: "string", description: "One to three sentences on why." },
       alternative: { type: "string", description: "One alternative line of play, in a sentence." },
-      morale: { type: "string", enum: ["press the attack", "fight cautiously", "fall back", "flee", "surrender"] },
+      morale: { type: "string", enum: MORALE },
       narration: { type: "string", description: "One or two vivid sentences to read aloud. No numbers." },
     },
     required: ["intent", "steps", "reasoning", "morale", "narration"],
@@ -71,6 +74,9 @@ Hooks.once("init", () => {
     scope: "client", config: true, type: String, default: "",
   });
   reg("model", { name: "Model", scope: "client", config: true, type: String, choices: MODELS, default: "claude-sonnet-5-5" });
+  // GM-private memory: orders, fight notes, plans and snapshots. A client setting
+  // lives in this browser's local storage and is never sent to other users.
+  reg("store", { scope: "client", config: false, type: Object, default: {} });
   reg("knowledge", {
     name: "What monsters know about the PCs",
     scope: "world", config: true, restricted: true, type: String, default: "observed",
@@ -87,12 +93,12 @@ Hooks.once("init", () => {
   reg("autoOpen", { name: "Open on hostile NPC turns", scope: "world", config: true, restricted: true, type: Boolean, default: true });
   reg("autoAdvise", {
     name: "Ask Claude automatically on major changes",
-    hint: "When a monster's turn opens and something important changed (or it's the creature's first turn), ask right away. Each request uses a little API credit.",
+    hint: "When a monster's turn opens and something important changed (or it's the creature's first turn on record), ask right away. Each request uses a little API credit.",
     scope: "world", config: true, restricted: true, type: Boolean, default: false,
   });
   reg("recentChat", {
     name: "Include recent public chat",
-    hint: "Lets the monster react to what just happened (the last 12 public messages; whispers and GM rolls are never sent).",
+    hint: "Lets the monster react to what just happened: up to 12 public messages from this scene since the encounter began. Whispers, blind rolls and GM rolls are never sent.",
     scope: "world", config: true, restricted: true, type: Boolean, default: true,
   });
 
@@ -118,12 +124,86 @@ Hooks.on("renderSettingsConfig", (app, html) => {
   } else if (keyInput) keyInput.type = "password";
 });
 
-Hooks.on("updateCombat", (combat, changed) => {
+Hooks.on("updateCombat", async (combat, changed) => {
   if (!game.user.isGM || !("turn" in changed || "round" in changed)) return;
+
+  // 1. Record the board as the previous creature's turn ends (forward moves only)
+  const prev = combat.previous;
+  const movedForward =
+    prev?.round != null &&
+    (combat.round > prev.round || (combat.round === prev.round && (combat.turn ?? 0) > (prev.turn ?? 0)));
+  if (movedForward && prev.tokenId) {
+    const ended = canvas.tokens?.get(prev.tokenId);
+    if (isHostileNpc(ended)) await recordTurnEnd(combat, ended, prev.round);
+  }
+
+  // 2. Open the window for the creature whose turn it is now
   if (!game.settings.get(MODULE_ID, "autoOpen")) return;
   const token = combat.combatant?.token?.object;
   if (isHostileNpc(token)) MonsterAdvisor.open(token, { fromTurn: true });
 });
+
+/* ------------------------------------------------------------------ */
+/*  Private storage (this GM's browser only)                           */
+/* ------------------------------------------------------------------ */
+
+const Store = {
+  _all() {
+    const raw = game.settings.get(MODULE_ID, "store");
+    return foundry.utils.deepClone(raw && typeof raw === "object" ? raw : {});
+  },
+  _world(all) {
+    const w = (all[game.world.id] ??= {});
+    w.orders ??= {};
+    w.combats ??= {};
+    return w;
+  },
+  read() {
+    return this._world(this._all());
+  },
+  combat(w, id) {
+    const c = (w.combats[id] ??= {});
+    c.notes ??= "";
+    c.plans ??= {};
+    c.records ??= {};
+    return c;
+  },
+  async update(fn) {
+    const all = this._all();
+    const w = this._world(all);
+    fn(w);
+    // Keep only the ten most recently used encounters
+    const stale = Object.entries(w.combats)
+      .sort((a, b) => (b[1].touched ?? 0) - (a[1].touched ?? 0))
+      .slice(10)
+      .map(([id]) => id);
+    for (const id of stale) delete w.combats[id];
+    await game.settings.set(MODULE_ID, "store", all);
+  },
+
+  orders: (actorId) => Store.read().orders[actorId] ?? "",
+  notes: (combatId) => (combatId ? Store.read().combats[combatId]?.notes ?? "" : ""),
+  record: (combatId, tokenId) => (combatId ? Store.read().combats[combatId]?.records?.[tokenId] ?? null : null),
+  plan: (combatId, tokenId) => (combatId ? Store.read().combats[combatId]?.plans?.[tokenId] ?? null : null),
+
+  setOrders: (actorId, text) => Store.update((w) => { w.orders[actorId] = text; }),
+  setNotes: (combatId, text) =>
+    Store.update((w) => { const c = Store.combat(w, combatId); c.notes = text; c.touched = Date.now(); }),
+  setPlan: (combatId, tokenId, round, plan) =>
+    Store.update((w) => { const c = Store.combat(w, combatId); c.plans[tokenId] = { round, plan }; c.touched = Date.now(); }),
+  setRecord: (combatId, tokenId, record) =>
+    Store.update((w) => { const c = Store.combat(w, combatId); c.records[tokenId] = record; c.touched = Date.now(); }),
+};
+
+// End of a monster's turn: save what the board looked like, plus the plan it used (if any)
+async function recordTurnEnd(combat, token, round) {
+  const p = Store.plan(combat.id, token.id);
+  await Store.setRecord(combat.id, token.id, {
+    round,
+    snapshot: takeSnapshot(token, combat),
+    plan: p && p.round === round ? p.plan : null,
+  });
+}
 
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                            */
@@ -135,7 +215,7 @@ const signed = (n) => (typeof n === "number" ? (n >= 0 ? `+${n}` : `${n}`) : und
 const round5 = (n) => Math.round(n / 5) * 5;
 
 function clean(html, max = 300) {
-  let s = String(html ?? "")
+  const s = String(html ?? "")
     .replace(/@Damage\[((?:[^[\]]|\[[^\]]*\])*)\]/g, "$1")
     .replace(/@\w+\[[^\]]*\]\{([^}]*)\}/g, "$1")
     .replace(/@\w+\[([^\]]*)\]/g, (m, inner) => inner.replace(/\|/g, ", "))
@@ -149,7 +229,7 @@ function clean(html, max = 300) {
 
 // Which side a token is on. The token's disposition wins when it's set to
 // friendly or hostile, because PF2e makes every NPC without a player owner
-// "opposition" by default, including friendly NPCs like Shalelu.
+// "opposition" by default, including friendly NPCs.
 function sideOf(t) {
   const a = t?.actor;
   if (!a || ["loot", "party", "army", "vehicle", "hazard"].includes(a.type)) return null;
@@ -174,21 +254,21 @@ function dist(a, b) {
 
 // Active conditions only (PF2e suppresses e.g. a lower frightened when a higher one applies)
 const activeConditions = (a) => a?.conditions?.active ?? a?.itemTypes?.condition ?? [];
+const findCondition = (a, slug) => activeConditions(a).find((c) => c.slug === slug) ?? null;
+const hasCondition = (a, slug) => !!findCondition(a, slug);
 function conditionsOf(a) {
-  const list = activeConditions(a).map((c) => (c.value ? `${c.name} ${c.value}` : c.name));
-  return [...new Set(list)];
+  return [...new Set(activeConditions(a).map((c) => (c.value ? `${c.name} ${c.value}` : c.name)))];
 }
-const condValue = (a, slug) =>
-  activeConditions(a).filter((c) => c.slug === slug).reduce((m, c) => Math.max(m, c.value ?? 1), 0);
 const UNSEEN = ["invisible", "undetected", "unnoticed", "hidden"];
 const unseenState = (a) => activeConditions(a).find((c) => UNSEEN.includes(c.slug))?.slug ?? null;
+const cannotTell = (a) => ["invisible", "undetected", "unnoticed"].includes(unseenState(a));
 
 function hpOf(a) {
   const hp = a?.system?.attributes?.hp;
   return { value: hp?.value ?? 0, max: hp?.max ?? 0 };
 }
 function isDown(a) {
-  return hpOf(a).value <= 0 || condValue(a, "dying") > 0 || condValue(a, "unconscious") > 0;
+  return hpOf(a).value <= 0 || hasCondition(a, "dying") || hasCondition(a, "unconscious");
 }
 function hpBand(a) {
   const { value, max } = hpOf(a);
@@ -201,10 +281,24 @@ function hpBand(a) {
   return "near death";
 }
 
-function defaultActions(a) {
-  let n = 3 - Math.min(3, Math.max(condValue(a, "slowed"), condValue(a, "stunned")));
-  if (condValue(a, "quickened")) n += 1;
-  return Math.max(0, Math.min(4, n));
+// How many actions this creature gets this turn, per PF2e's condition rules
+function actionBudget(a) {
+  for (const slug of ["paralyzed", "petrified", "unconscious", "dying"]) {
+    if (hasCondition(a, slug)) return { actions: 0, quickened: false, note: `It's ${slug} and can't act.` };
+  }
+  const stunned = findCondition(a, "stunned");
+  if (stunned && !stunned.value) {
+    return { actions: 0, quickened: false, note: "Stunned for a duration: it can't act until that ends." };
+  }
+  // Stunned (with a value) overrides slowed while it lasts
+  const lost = stunned?.value ? stunned.value : findCondition(a, "slowed")?.value ?? 0;
+  const actions = Math.max(0, 3 - Math.min(3, lost));
+  const quickened = hasCondition(a, "quickened") && actions > 0;
+  const notes = [];
+  if (stunned?.value) notes.push(`Stunned ${stunned.value}: loses ${Math.min(3, stunned.value)} action(s).`);
+  else if (lost) notes.push(`Slowed ${lost}: loses ${lost} action(s).`);
+  if (quickened) notes.push("Quickened: +1 action, limited to what its source allows.");
+  return { actions, quickened, note: notes.join(" ") };
 }
 
 function speedsOf(a) {
@@ -313,29 +407,45 @@ function spellsOf(a) {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Snapshots: what the creature saw last turn, and what changed       */
+/*  Who's in the fight                                                 */
 /* ------------------------------------------------------------------ */
 
-function takeSnapshot(token) {
+// Tokens the creature can reasonably account for: combatants in this encounter
+// when there is one on this scene, otherwise anyone within 240 ft.
+function relevantOthers(token, combat = game.combat) {
+  const others = canvas.tokens.placeables.filter((t) => t !== token && !t.document.hidden && sideOf(t));
+  const inEncounter = combat?.scene?.id === canvas.scene?.id
+    ? new Set(combat.combatants.map((c) => c.tokenId).filter(Boolean))
+    : null;
+  if (inEncounter?.size) return others.filter((t) => inEncounter.has(t.id));
+  return others.filter((t) => dist(token, t) <= 240);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Snapshots: what the board looked like, and what changed            */
+/* ------------------------------------------------------------------ */
+
+function takeSnapshot(token, combat = game.combat) {
   const a = token.actor;
-  const side = (filter) =>
-    Object.fromEntries(
-      canvas.tokens.placeables
-        .filter((t) => t !== token && filter(t) && !t.document.hidden)
-        .map((t) => [t.id, {
-          name: t.name,
-          hp: hpOf(t.actor).value,
-          max: hpOf(t.actor).max,
-          band: ["invisible", "undetected", "unnoticed"].includes(unseenState(t.actor)) ? "unknown" : hpBand(t.actor),
-          conditions: conditionsOf(t.actor),
-          distance: unseenState(t.actor) ? null : round5(dist(token, t)),
-        }])
-    );
+  const others = relevantOthers(token, combat);
+  const entry = (t) => [t.id, {
+    name: t.name,
+    hp: hpOf(t.actor).value,
+    max: hpOf(t.actor).max,
+    band: cannotTell(t.actor) ? "unknown" : hpBand(t.actor),
+    conditions: conditionsOf(t.actor),
+    distance: unseenState(t.actor) ? null : round5(dist(token, t)),
+  }];
   return {
-    round: game.combat?.round ?? 0,
-    self: { hp: hpOf(a).value, max: hpOf(a).max, conditions: conditionsOf(a) },
-    enemies: side(isPartySide),
-    allies: side(isMonsterSide),
+    round: combat?.round ?? 0,
+    self: {
+      hp: hpOf(a).value,
+      max: hpOf(a).max,
+      conditions: conditionsOf(a),
+      reach: a.getReach?.({ action: "attack" }) ?? 5,
+    },
+    enemies: Object.fromEntries(others.filter(isPartySide).map(entry)),
+    allies: Object.fromEntries(others.filter(isMonsterSide).map(entry)),
   };
 }
 
@@ -355,10 +465,11 @@ function diffSnapshots(prev, now, { exactEnemyHp }) {
   if (gained.length) { lines.push(`New on me: ${gained.join(", ")}.`); major = true; }
   if (ended.length) lines.push(`No longer on me: ${ended.join(", ")}.`);
 
+  const reach = now.self.reach ?? 5;
   const compare = (label, before, after, isEnemy) => {
     for (const [id, n] of Object.entries(after)) {
       const p = before[id];
-      if (!p) { lines.push(`${label} ${n.name} appeared, ${n.distance} ft away.`); major = true; continue; }
+      if (!p) { lines.push(`${label} ${n.name} appeared${n.distance != null ? `, ${n.distance} ft away` : ""}.`); major = true; continue; }
       if (n.band === "down" && p.band !== "down") { lines.push(`${label} ${n.name} went down.`); major = true; continue; }
       if (n.band !== "down" && p.band === "down") { lines.push(`${label} ${n.name} is back up.`); major = true; }
       if (isEnemy && !exactEnemyHp) {
@@ -370,10 +481,22 @@ function diffSnapshots(prev, now, { exactEnemyHp }) {
       const e = p.conditions.filter((c) => !n.conditions.includes(c));
       if (g.length) lines.push(`${label} ${n.name} gained ${g.join(", ")}.`);
       if (e.length) lines.push(`${label} ${n.name} lost ${e.join(", ")}.`);
-      if (n.distance != null && p.distance != null && Math.abs(n.distance - p.distance) >= 10) lines.push(`${label} ${n.name} moved: ${p.distance} → ${n.distance} ft from me.`);
+      if (n.distance != null && p.distance != null && n.distance !== p.distance) {
+        const wasIn = p.distance <= reach;
+        const isIn = n.distance <= reach;
+        if (isEnemy && wasIn !== isIn) {
+          lines.push(`${label} ${n.name} moved ${isIn ? "into" : "out of"} my reach (${p.distance} → ${n.distance} ft).`);
+          major = true;
+        } else if (Math.abs(n.distance - p.distance) >= 10) {
+          lines.push(`${label} ${n.name} moved: ${p.distance} → ${n.distance} ft from me.`);
+        }
+      } else if ((n.distance == null) !== (p.distance == null)) {
+        lines.push(`${label} ${n.name} ${n.distance == null ? "can no longer be seen clearly" : "is visible again"}.`);
+        if (isEnemy) major = true;
+      }
     }
     for (const [id, p] of Object.entries(before)) {
-      if (!after[id]) { lines.push(`${label} ${p.name} is gone from sight.`); major = true; }
+      if (!after[id]) { lines.push(`${label} ${p.name} is gone.`); major = true; }
     }
   };
   compare("Enemy", prev.enemies, now.enemies, true);
@@ -381,22 +504,17 @@ function diffSnapshots(prev, now, { exactEnemyHp }) {
   return { lines, major, first: false };
 }
 
-async function getRecord(token) {
-  return game.combat?.getFlag(MODULE_ID, `records.${token.id}`) ?? null;
-}
-async function saveRecord(token, snapshot, plan) {
-  if (!game.combat) return;
-  await game.combat.setFlag(MODULE_ID, `records.${token.id}`, { snapshot, plan, round: snapshot.round });
-}
-
 /* ------------------------------------------------------------------ */
-/*  Building the request                                               */
+/*  Building and checking the request                                  */
 /* ------------------------------------------------------------------ */
 
-function recentChat() {
+// Public messages from this scene, since this encounter began
+function recentChat(combat = game.combat) {
+  const since = combat?._stats?.createdTime ?? 0;
+  const sceneId = canvas.scene?.id;
   return game.messages.contents
-    .slice(-60)
-    .filter((m) => !m.whisper?.length && !m.blind)
+    .filter((m) => !m.whisper?.length && !m.blind && (m.timestamp ?? 0) >= since)
+    .filter((m) => !m.speaker?.scene || m.speaker.scene === sceneId)
     .slice(-12)
     .map((m) => {
       const who = m.speaker?.alias ?? m.author?.name ?? "";
@@ -412,7 +530,6 @@ function recentChat() {
 
 function describeOther(token, t, full) {
   const a = t.actor;
-  const unseen = unseenState(a);
   const entry = {
     name: t.name,
     distance_ft: round5(dist(token, t)),
@@ -420,16 +537,15 @@ function describeOther(token, t, full) {
     health: hpBand(a),
     conditions: conditionsOf(a),
   };
+  if (a.type === "character") entry.looks_like = `${a.ancestry?.name ?? ""} ${a.class?.name ?? ""}`.trim() || undefined;
+  const unseen = unseenState(a);
   if (unseen) {
     // The creature doesn't see them clearly; don't hand Claude a precise position
     entry.cannot_see_clearly = unseen;
     entry.distance_ft = unseen === "hidden" ? `about ${entry.distance_ft}` : "unknown";
     if (unseen !== "hidden") entry.health = "unknown";
     delete entry.elevation_ft;
-  }
-  if (a.type === "character") entry.looks_like = `${a.ancestry?.name ?? ""} ${a.class?.name ?? ""}`.trim() || undefined;
-  else entry.level = a.level;
-  if (full) {
+  } else if (full) {
     const { value, max } = hpOf(a);
     Object.assign(entry, {
       hp: `${value}/${max}`,
@@ -442,26 +558,24 @@ function describeOther(token, t, full) {
   return entry;
 }
 
-function buildRequest(token, { actions, turnNote, orders, fightNotes, diff, lastPlan }) {
+function buildRequest(token, combat, { budget, actions, turnNote, orders, fightNotes, diff, lastPlan }) {
   const a = token.actor;
   const full = game.settings.get(MODULE_ID, "knowledge") === "full";
-  const combat = game.combat;
   const { value, max } = hpOf(a);
 
-  const others = canvas.tokens.placeables.filter((t) => t !== token && !t.document.hidden);
+  const others = relevantOthers(token, combat);
   const enemies = others.filter(isPartySide);
   const allies = others
     .filter(isMonsterSide)
     .map((t) => ({ t, d: dist(token, t) }))
-    .filter((x) => x.d <= 120)
     .sort((x, y) => x.d - y.d)
     .slice(0, 10)
     .map((x) => x.t);
 
   const enemyData = enemies.map((e) => {
     const entry = describeOther(token, e, full);
-    const flankers = allies.filter((al) => dist(al, e) <= 5).map((al) => al.name);
-    if (flankers.length) entry.my_allies_adjacent = flankers;
+    const adjacent = allies.filter((al) => dist(al, e) <= 5).map((al) => al.name);
+    if (adjacent.length) entry.my_allies_adjacent = adjacent;
     return entry;
   });
 
@@ -496,12 +610,14 @@ function buildRequest(token, { actions, turnNote, orders, fightNotes, diff, last
       spellcasting: spellsOf(a),
     },
     enemies: enemyData,
-    allies: allies.map((t) => describeOther(token, t, true)),
+    // Allies get the same level of detail as enemies: what the creature can see
+    allies: allies.map((t) => describeOther(token, t, false)),
     round: combat?.round,
     acts_next: nextUp,
-    recent_events: game.settings.get(MODULE_ID, "recentChat") ? recentChat() : undefined,
+    recent_events: game.settings.get(MODULE_ID, "recentChat") ? recentChat(combat) : undefined,
   };
 
+  const budgetLine = `ACTIONS AVAILABLE THIS TURN: ${actions}${budget.quickened ? " (plus 1 quickened action, limited to what its source allows)" : ""}`;
   const sections = [
     `TABLE GUIDANCE:\n${game.settings.get(MODULE_ID, "guidance")}`,
     orders ? `STANDING ORDERS FOR THIS CREATURE (from the GM; follow them):\n${orders}` : null,
@@ -509,11 +625,38 @@ function buildRequest(token, { actions, turnNote, orders, fightNotes, diff, last
     turnNote ? `GM NOTE FOR THIS TURN:\n${turnNote}` : null,
     lastPlan ? `MY PLAN LAST TURN (round ${lastPlan.round}):\n${lastPlan.intent}\n${(lastPlan.steps ?? []).map((s) => `- ${s.what}${s.target ? ` → ${s.target}` : ""}`).join("\n")}` : null,
     diff && !diff.first ? `CHANGES SINCE MY LAST TURN:\n${diff.lines.length ? diff.lines.join("\n") : "Nothing important changed."}` : null,
-    `ACTIONS AVAILABLE THIS TURN: ${actions}`,
+    budgetLine,
     `SITUATION (JSON):\n${JSON.stringify(data)}`,
   ];
   return sections.filter(Boolean).join("\n\n");
 }
+
+// Never trust the reply's shape: coerce every field before it's rendered or saved
+function validatePlan(raw) {
+  if (!raw || typeof raw !== "object") throw new Error("Claude's reply wasn't a plan.");
+  const str = (v, max) => (typeof v === "string" ? v : v == null ? "" : String(v)).trim().slice(0, max);
+  const steps = (Array.isArray(raw.steps) ? raw.steps : [])
+    .slice(0, 6)
+    .map((s) => ({
+      actions: Math.max(0, Math.min(3, Math.trunc(Number(s?.actions)) || 0)),
+      what: str(s?.what, 120),
+      target: str(s?.target, 160),
+      note: str(s?.note, 200),
+    }))
+    .filter((s) => s.what);
+  if (!steps.length) throw new Error("Claude's plan had no steps.");
+  return {
+    intent: str(raw.intent, 200) || "(no summary)",
+    steps,
+    reaction: str(raw.reaction, 200),
+    reasoning: str(raw.reasoning, 600),
+    alternative: str(raw.alternative, 300),
+    morale: MORALE.includes(raw.morale) ? raw.morale : "press the attack",
+    narration: str(raw.narration, 500),
+  };
+}
+
+const planCost = (plan) => (plan?.steps ?? []).reduce((n, s) => n + (Number(s.actions) || 0), 0);
 
 async function askClaude(content) {
   const key = game.settings.get(MODULE_ID, "apiKey");
@@ -540,14 +683,16 @@ async function askClaude(content) {
     throw new Error(`Claude API error ${msg}`);
   }
   const data = await res.json();
-  const plan = data.content?.find((c) => c.type === "tool_use")?.input;
-  if (!plan) throw new Error(`No plan came back (stop reason: ${data.stop_reason ?? "unknown"}).`);
-  return plan;
+  const input = data.content?.find((c) => c.type === "tool_use")?.input;
+  if (!input) throw new Error(`No plan came back (stop reason: ${data.stop_reason ?? "unknown"}).`);
+  return validatePlan(input);
 }
 
 /* ------------------------------------------------------------------ */
 /*  The window                                                         */
 /* ------------------------------------------------------------------ */
+
+const turnKeyFor = (combat, token) => `${combat?.id ?? "none"}|${combat?.round ?? 0}|${token.id}`;
 
 class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
   static instance = null;
@@ -566,6 +711,11 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     },
   };
 
+  /** Requests in flight, by turn key */
+  pending = new Set();
+  /** Finished plans and errors by turn key, so switching away and back keeps them */
+  results = new Map();
+
   static async open(token, { fromTurn = false } = {}) {
     if (!game.user.isGM) return;
     token ??= canvas.tokens.controlled[0] ?? game.combat?.combatant?.token?.object;
@@ -574,33 +724,63 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
       return;
     }
     const app = (this.instance ??= new this());
-    await app.setToken(token);
+    app.setToken(token);
     await app.render({ force: true });
-    if (fromTurn && game.settings.get(MODULE_ID, "autoAdvise") && app.diff?.major && !app.plan) app.advise();
+    if (fromTurn && game.settings.get(MODULE_ID, "autoAdvise") && app.diff?.major && !app.current?.plan) app.advise();
   }
 
   get title() {
     return this.token ? `Monster Advisor: ${this.token.name}` : "Monster Advisor";
   }
 
-  async setToken(token) {
-    const turnKey = `${game.combat?.id ?? "none"}-${game.combat?.round ?? 0}-${token.id}`;
-    if (turnKey === this.turnKey) return;
+  /** Plan or error for the creature currently shown */
+  get current() {
+    return this.results.get(this.turnKey) ?? null;
+  }
+
+  setToken(token) {
+    const combat = game.combat;
+    const turnKey = turnKeyFor(combat, token);
+    if (turnKey === this.turnKey && this.token === token) return;
     this.turnKey = turnKey;
     this.token = token;
-    this.plan = null;
-    this.error = null;
+    this.combatId = combat?.id ?? null;
     this.turnNote = "";
-    this.actionCount = defaultActions(token.actor);
-    this.snapshot = takeSnapshot(token);
-    const record = await getRecord(token);
-    // Only compare against a record from an earlier round
+    this.budget = actionBudget(token.actor);
+    this.actionCount = this.budget.actions;
+    this.snapshot = takeSnapshot(token, combat);
+    const record = Store.record(this.combatId, token.id);
+    // Compare against the end of this creature's previous turn
     this.record = record && record.round < this.snapshot.round ? record : null;
     this.diff = diffSnapshots(this.record?.snapshot, this.snapshot, {
       exactEnemyHp: game.settings.get(MODULE_ID, "knowledge") === "full",
     });
+    // Drop finished results from earlier rounds
+    for (const key of this.results.keys()) {
+      if (!this.pending.has(key) && key.split("|")[1] !== String(combat?.round ?? 0)) this.results.delete(key);
+    }
     // ApplicationV2 only sets the window title on first render
     if (this.window?.title) this.window.title.textContent = this.title;
+  }
+
+  /** Why "Same plan" can't be used right now, or null if it can */
+  samePlanBlocker() {
+    const last = this.record?.plan;
+    if (!last) return "No plan on record from its last turn.";
+    if (this.diff?.major) return "Something important changed since then.";
+    const cost = planCost(last);
+    if (cost !== this.actionCount) return `Last plan used ${cost} actions; it has ${this.actionCount} now.`;
+    for (const e of Object.values(this.snapshot.enemies)) {
+      const named = last.steps.some((s) => s.target && s.target.toLowerCase().includes(e.name.toLowerCase()));
+      if (named && (e.band === "down" || e.distance == null)) return `${e.name} is down or can't be seen.`;
+    }
+    const lastTargets = Object.values(this.record.snapshot.enemies)
+      .filter((p) => last.steps.some((s) => s.target?.toLowerCase().includes(p.name.toLowerCase())))
+      .map((p) => p.name);
+    for (const name of lastTargets) {
+      if (!Object.values(this.snapshot.enemies).some((e) => e.name === name)) return `${name} is no longer in the fight.`;
+    }
+    return null;
   }
 
   async _renderHTML() {
@@ -608,17 +788,19 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     const a = t?.actor;
     if (!a) return `<p>No creature selected.</p>`;
     const base = baseActor(t);
-    const orders = base?.getFlag(MODULE_ID, "orders") ?? "";
-    const fightNotes = game.combat?.getFlag(MODULE_ID, "notes") ?? "";
+    const orders = Store.orders(base?.id);
+    const fightNotes = Store.notes(this.combatId);
     const { value, max } = hpOf(a);
     const conds = conditionsOf(a);
-    const actionOpts = [0, 1, 2, 3, 4]
+    const loading = this.pending.has(this.turnKey);
+    const result = this.current;
+    const actionOpts = [0, 1, 2, 3]
       .map((n) => `<option value="${n}" ${n === this.actionCount ? "selected" : ""}>${n}</option>`)
       .join("");
 
     let changes = "";
     if (this.diff?.first) {
-      changes = `<div class="ma-changes"><b>First turn on record.</b> Claude will plan from scratch.</div>`;
+      changes = `<div class="ma-changes"><b>No earlier turn on record.</b> Claude will plan from scratch.</div>`;
     } else if (this.diff) {
       const badge = this.diff.major
         ? `<span class="ma-badge ma-major">Major change</span>`
@@ -627,44 +809,48 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
         ? `<ul>${this.diff.lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`
         : `<p>Nothing important changed.</p>`;
       const last = this.record?.plan
-        ? `<p class="ma-last"><b>Last turn (round ${this.record.round}):</b> ${esc(this.record.plan.intent)}</p>`
-        : "";
-      changes = `<div class="ma-changes"><div class="ma-changes-head"><b>Since last turn</b> ${badge}</div>${list}${last}</div>`;
+        ? `<p class="ma-last"><b>Last turn (round ${esc(this.record.round)}):</b> ${esc(this.record.plan.intent)}</p>`
+        : `<p class="ma-last">Last turn was played without a plan from here.</p>`;
+      changes = `<div class="ma-changes"><div class="ma-changes-head"><b>Since its last turn</b> ${badge}</div>${list}${last}</div>`;
     }
 
-    const adviseLabel = this.loading
+    const adviseLabel = loading
       ? `<i class="fa-solid fa-spinner fa-spin"></i> Thinking…`
-      : this.plan ? `<i class="fa-solid fa-rotate"></i> Ask again` : `<i class="fa-solid fa-brain"></i> Ask Claude`;
-    const samePlan = this.record?.plan && !this.plan
-      ? `<button type="button" data-action="samePlan" ${this.loading ? "disabled" : ""}><i class="fa-solid fa-repeat"></i> Same plan</button>`
-      : "";
+      : result?.plan ? `<i class="fa-solid fa-rotate"></i> Ask again` : `<i class="fa-solid fa-brain"></i> Ask Claude`;
+    let samePlan = "";
+    if (this.record?.plan && !result?.plan) {
+      const blocker = this.samePlanBlocker();
+      samePlan = `<button type="button" data-action="samePlan" ${loading || blocker ? "disabled" : ""} ${blocker ? `data-tooltip="${esc(blocker)}"` : ""}><i class="fa-solid fa-repeat"></i> Same plan</button>`;
+      if (blocker) samePlan += `<p class="ma-hint">${esc(blocker)}</p>`;
+    }
 
     return `<section class="ma">
       <header class="ma-head">
         <img src="${esc(t.document.texture?.src)}" alt="">
         <div>
           <h2>${esc(t.name)}</h2>
-          <p>Level ${a.level} · HP ${value}/${max}${conds.length ? ` · ${esc(conds.join(", "))}` : ""}</p>
+          <p>Level ${esc(a.level)} · HP ${esc(value)}/${esc(max)}${conds.length ? ` · ${esc(conds.join(", "))}` : ""}</p>
         </div>
         <button type="button" class="ma-icon" data-action="useSelected" data-tooltip="Switch to the selected token"><i class="fa-solid fa-crosshairs"></i></button>
       </header>
       ${changes}
-      <div class="ma-row"><label>Actions this turn</label><select name="actionCount">${actionOpts}</select></div>
+      <div class="ma-row"><label>Actions this turn</label><select name="actionCount">${actionOpts}</select>
+        ${this.budget?.note ? `<span class="ma-hint">${esc(this.budget.note)}</span>` : ""}</div>
       <details class="ma-notes" ${orders || fightNotes ? "open" : ""}>
-        <summary>Orders and notes</summary>
-        <label>Standing orders <small>(saved for every ${esc(base?.name ?? "copy")})</small></label>
+        <summary>Orders and notes <small>(private to you)</small></summary>
+        <label>Standing orders <small>(for every ${esc(base?.name ?? "copy")})</small></label>
         <textarea name="orders" rows="2" placeholder="e.g. Fights to the death. Protects the Tar Root.">${esc(orders)}</textarea>
-        ${game.combat ? `<label>Fight notes <small>(this combat, shared by all monsters)</small></label>
+        ${this.combatId ? `<label>Fight notes <small>(this combat, shared by all monsters)</small></label>
         <textarea name="fightNotes" rows="2" placeholder="e.g. The Exemplar shrugged off fire. Spore Spray is recharging.">${esc(fightNotes)}</textarea>` : ""}
       </details>
       <label>This turn <small>(optional)</small></label>
       <textarea name="turnNote" rows="1" placeholder="e.g. The bridge is out; it's standing in difficult terrain.">${esc(this.turnNote)}</textarea>
       <div class="ma-buttons">
-        <button type="button" class="ma-advise" data-action="advise" ${this.loading ? "disabled" : ""}>${adviseLabel}</button>
+        <button type="button" class="ma-advise" data-action="advise" ${loading ? "disabled" : ""}>${adviseLabel}</button>
         ${samePlan}
       </div>
-      ${this.error ? `<p class="ma-error">${esc(this.error)}</p>` : ""}
-      ${this.plan ? this.#planHTML(this.plan) : ""}
+      ${result?.error ? `<p class="ma-error">${esc(result.error)}</p>` : ""}
+      ${result?.plan ? this.#planHTML(result.plan) : ""}
     </section>`;
   }
 
@@ -672,26 +858,41 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     content.innerHTML = result;
   }
 
-  _onRender() {
+  async _onRender() {
     const el = this.element;
-    el.querySelector("[name=actionCount]")?.addEventListener("change", (ev) => (this.actionCount = Number(ev.target.value)));
+    el.querySelector("[name=actionCount]")?.addEventListener("change", (ev) => {
+      this.actionCount = Number(ev.target.value);
+      this.render(); // re-check whether Same plan still fits
+    });
     el.querySelector("[name=turnNote]")?.addEventListener("input", (ev) => (this.turnNote = ev.target.value));
-    el.querySelector("[name=orders]")?.addEventListener("change", (ev) => baseActor(this.token)?.setFlag(MODULE_ID, "orders", ev.target.value));
-    el.querySelector("[name=fightNotes]")?.addEventListener("change", (ev) => game.combat?.setFlag(MODULE_ID, "notes", ev.target.value));
+    el.querySelector("[name=orders]")?.addEventListener("change", (ev) => {
+      const base = baseActor(this.token);
+      if (base) Store.setOrders(base.id, ev.target.value);
+    });
+    el.querySelector("[name=fightNotes]")?.addEventListener("change", (ev) => {
+      if (this.combatId) Store.setNotes(this.combatId, ev.target.value);
+    });
   }
 
   #planHTML(p, { forChat = false } = {}) {
-    const glyph = (n) => `<span class="action-glyph">${n === 0 ? "F" : n}</span>`;
-    const steps = (p.steps ?? [])
+    // Every model-provided value is escaped; action counts were already coerced to 0–3
+    const glyph = (n) => `<span class="action-glyph">${n === 0 ? "F" : esc(n)}</span>`;
+    const steps = p.steps
       .map((s) => `<li>${glyph(s.actions)} <b>${esc(s.what)}</b>${s.target ? ` → ${esc(s.target)}` : ""}${s.note ? `<div class="ma-note">${esc(s.note)}</div>` : ""}</li>`)
       .join("");
+    const cost = planCost(p);
+    const allowed = this.actionCount + (this.budget?.quickened ? 1 : 0);
+    const costWarn = !forChat && cost > allowed
+      ? `<p class="ma-error">This plan uses ${cost} actions; it only has ${allowed}.</p>`
+      : "";
     const reused = p.reused ? ` <span class="ma-badge">Same as last turn</span>` : "";
     const buttons = forChat ? "" : `<div class="ma-buttons">
         <button type="button" data-action="whisper"><i class="fa-solid fa-user-secret"></i> Whisper to me</button>
         <button type="button" data-action="narrate"><i class="fa-solid fa-feather"></i> Post narration</button>
       </div>`;
     return `<div class="ma-result">
-      <p class="ma-intent"><b>${esc(p.intent)}</b> <span class="ma-badge">${esc(p.morale ?? "")}</span>${reused}</p>
+      <p class="ma-intent"><b>${esc(p.intent)}</b> <span class="ma-badge">${esc(p.morale)}</span>${reused}</p>
+      ${costWarn}
       <ol class="ma-steps">${steps}</ol>
       ${p.reaction ? `<p><b>Reaction:</b> ${esc(p.reaction)}</p>` : ""}
       ${p.reasoning ? `<p class="ma-why">${esc(p.reasoning)}</p>` : ""}
@@ -710,43 +911,62 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     if (!Number.isNaN(ac)) this.actionCount = ac;
     const base = baseActor(this.token);
     const orders = val("orders");
-    if (base && orders !== undefined && orders !== (base.getFlag(MODULE_ID, "orders") ?? "")) await base.setFlag(MODULE_ID, "orders", orders);
+    if (base && orders !== undefined && orders !== Store.orders(base.id)) await Store.setOrders(base.id, orders);
     const notes = val("fightNotes");
-    if (game.combat && notes !== undefined && notes !== (game.combat.getFlag(MODULE_ID, "notes") ?? "")) await game.combat.setFlag(MODULE_ID, "notes", notes);
+    if (this.combatId && notes !== undefined && notes !== Store.notes(this.combatId)) await Store.setNotes(this.combatId, notes);
   }
 
   async advise() {
-    if (this.loading || !this.token) return;
+    if (!this.token || this.pending.has(this.turnKey)) return;
     if (!game.settings.get(MODULE_ID, "apiKey")) {
-      this.error = "Add your Claude API key in Configure Settings → PF2e Monster Advisor.";
+      this.results.set(this.turnKey, { error: "Add your Claude API key in Configure Settings → PF2e Monster Advisor." });
       return this.render();
     }
     await this.#saveInputs();
-    this.loading = true;
-    this.error = null;
+
+    // Capture everything about this request now. The window may show a different
+    // creature, round or combat by the time the reply arrives.
+    const combat = game.combat;
+    const ctx = {
+      key: this.turnKey,
+      token: this.token,
+      combat,
+      combatId: this.combatId,
+      round: combat?.round ?? 0,
+      record: this.record,
+      budget: this.budget,
+      actions: this.actionCount,
+      turnNote: this.turnNote,
+    };
+    this.pending.add(ctx.key);
+    this.results.delete(ctx.key);
     await this.render();
+
     try {
-      const base = baseActor(this.token);
-      // Re-read the board right before asking, in case things moved
-      this.snapshot = takeSnapshot(this.token);
-      this.diff = diffSnapshots(this.record?.snapshot, this.snapshot, {
+      const snapshot = takeSnapshot(ctx.token, ctx.combat);
+      const diff = diffSnapshots(ctx.record?.snapshot, snapshot, {
         exactEnemyHp: game.settings.get(MODULE_ID, "knowledge") === "full",
       });
-      const content = buildRequest(this.token, {
-        actions: this.actionCount,
-        turnNote: this.turnNote,
-        orders: base?.getFlag(MODULE_ID, "orders"),
-        fightNotes: game.combat?.getFlag(MODULE_ID, "notes"),
-        diff: this.diff,
-        lastPlan: this.record?.plan ? { ...this.record.plan, round: this.record.round } : null,
+      if (this.turnKey === ctx.key) { this.snapshot = snapshot; this.diff = diff; }
+      const content = buildRequest(ctx.token, ctx.combat, {
+        budget: ctx.budget,
+        actions: ctx.actions,
+        turnNote: ctx.turnNote,
+        orders: Store.orders(baseActor(ctx.token)?.id),
+        fightNotes: Store.notes(ctx.combatId),
+        diff,
+        lastPlan: ctx.record?.plan ? { ...ctx.record.plan, round: ctx.record.round } : null,
       });
-      this.plan = await askClaude(content);
-      await saveRecord(this.token, this.snapshot, this.plan);
+      const plan = await askClaude(content);
+      // Saved under the creature and combat that asked, whatever the window shows now
+      if (ctx.combatId) await Store.setPlan(ctx.combatId, ctx.token.id, ctx.round, plan);
+      this.results.set(ctx.key, { plan });
+      if (this.turnKey !== ctx.key) ui.notifications.info(`Monster Advisor: the plan for ${ctx.token.name} is ready.`);
     } catch (err) {
       console.error(`${MODULE_ID} |`, err);
-      this.error = err.message ?? String(err);
+      this.results.set(ctx.key, { error: err.message ?? String(err) });
     } finally {
-      this.loading = false;
+      this.pending.delete(ctx.key);
       this.render();
     }
   }
@@ -756,32 +976,38 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
   }
 
   static async #onSamePlan() {
-    if (!this.record?.plan) return;
+    if (!this.record?.plan || this.samePlanBlocker()) return;
     await this.#saveInputs();
-    this.snapshot = takeSnapshot(this.token);
-    this.plan = { ...this.record.plan, reused: true };
-    await saveRecord(this.token, this.snapshot, this.record.plan);
+    const plan = { ...this.record.plan, reused: true };
+    if (this.combatId) await Store.setPlan(this.combatId, this.token.id, this.snapshot.round, this.record.plan);
+    this.results.set(this.turnKey, { plan });
     this.render();
   }
 
   static async #onUseSelected() {
     const t = canvas.tokens.controlled[0];
     if (!t?.actor) return ui.notifications.warn("Monster Advisor: select a token first.");
-    this.turnKey = null;
-    await this.setToken(t);
+    this.setToken(t);
     this.render();
   }
 
   static async #onWhisper() {
-    if (!this.plan) return;
+    const plan = this.current?.plan;
+    if (!plan) return;
     await ChatMessage.create({
-      content: `<h3>${esc(this.token.name)}</h3>${this.#planHTML(this.plan, { forChat: true })}`,
-      whisper: ChatMessage.getWhisperRecipients("GM").map((u) => u.id),
+      speaker: { alias: "Monster Advisor" },
+      content: `<h3>${esc(this.token.name)}</h3>${this.#planHTML(plan, { forChat: true })}`,
+      whisper: [game.user.id],
     });
   }
 
   static async #onNarrate() {
-    if (!this.plan?.narration) return;
-    await ChatMessage.create({ content: `<p><em>${esc(this.plan.narration)}</em></p>` });
+    const plan = this.current?.plan;
+    if (!plan?.narration) return;
+    // Explicit speaker, so Foundry doesn't fall back to the selected token and reveal its name
+    await ChatMessage.create({
+      speaker: { alias: game.user.name, scene: null, actor: null, token: null },
+      content: `<p><em>${esc(plan.narration)}</em></p>`,
+    });
   }
 }
