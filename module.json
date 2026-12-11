@@ -2,7 +2,7 @@
   "id": "pf2e-vizier",
   "title": "PF2e Vizier: Monster Advisor",
   "description": "A GM-only window that asks Claude to suggest a monster's turn, using what the creature can see, its standing orders, and what changed since its last turn.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "authors": [
     {
       "name": "Eric"

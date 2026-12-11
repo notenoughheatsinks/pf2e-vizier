@@ -29,7 +29,7 @@ game.combat = combat;
 globalThis.canvas = { scene:{id:"s1"}, tokens:{ placeables:[A,B,P], controlled:[], get:(id)=>[A,B,P].find(t=>t.id===id) }, grid:{ measurePath:()=>({distance:0}) } };
 globalThis.ChatMessage = { create: async (d)=>{ console.log("  [chat]", JSON.stringify({speaker:d.speaker, whisper:d.whisper})); } };
 let release; 
-globalThis.fetch = async () => { await new Promise(r => release = r); return { ok:true, json: async()=>({ content:[{ type:"tool_use", input:{ intent:"Smash Kyra", steps:[{actions:"<img src=x onerror=alert(1)>", what:"Strike"},{actions:7,what:"Stride"}], reasoning:"r", morale:"rage!!", narration:"n" } }] }) }; };
+globalThis.fetch = async () => { await new Promise(r => release = r); return { ok:true, json: async()=>({ content:[{ type:"tool_use", name:"propose_turn", input:{ intent:"Smash Kyra", steps:[{actions:"<img src=x onerror=alert(1)>", what:"Strike"},{actions:7,what:"Stride"}], reasoning:"r", morale:"rage!!", narration:"n" } }] }) }; };
 
 const src = readFileSync(ADVISOR, 'utf8') + '\nexport { MonsterAdvisor, Store, actionBudget, diffSnapshots, takeSnapshot, validatePlan, turnKeyFor };';
 const TMP = join(tmpdir(), 'advisor_test3.mjs'); writeFileSync(TMP, src);

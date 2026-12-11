@@ -64,11 +64,15 @@ The GM may run your plan automatically, so label every step precisely:
 - target_id is the id (E1, F1, ...) of the creature the step affects, or empty for none or an area.
 Answer only through the propose_turn tool.`;
 
+// strict: Claude's input must match this schema exactly. Strict schemas need
+// additionalProperties: false on every object and don't support minimum/maximum.
 const PROPOSE_TURN_TOOL = {
   name: "propose_turn",
-  description: "Propose this creature's turn for the GM.",
+  description: "Propose this creature's turn for the GM. Always answer by calling this tool.",
+  strict: true,
   input_schema: {
     type: "object",
+    additionalProperties: false,
     properties: {
       intent: { type: "string", description: "One short line: the overall plan." },
       steps: {
@@ -76,8 +80,9 @@ const PROPOSE_TURN_TOOL = {
         description: "The actions in order.",
         items: {
           type: "object",
+          additionalProperties: false,
           properties: {
-            actions: { type: "integer", minimum: 0, maximum: 3, description: "Action cost; 0 for a free action." },
+            actions: { type: "integer", description: "Action cost from 0 to 3; 0 for a free action." },
             kind: { type: "string", enum: STEP_KINDS },
             ref: { type: "string", description: "Id of the Strike, ability or spell (S1, A1, P1), or the basic action or movement name. Empty for 'other'." },
             target_id: { type: "string", description: "Id of the creature this step targets (E1, F1, ...), or empty." },
@@ -759,33 +764,55 @@ function validatePlan(raw, refs = {}) {
 
 const planCost = (plan) => (plan?.steps ?? []).reduce((n, s) => n + (Number(s.actions) || 0), 0);
 
+// Sonnet 5.5, Opus 5.5 and some other models reject a forced tool_choice with a 400.
+// Remember which models do, for this session, and ask them with tool_choice "auto".
+const forcedToolRejected = new Set();
+
 async function askClaude(content, refs) {
   const key = game.settings.get(MODULE_ID, "apiKey");
-  const res = await fetch(API_URL, {
-    method: "POST",
-    headers: {
-      "x-api-key": key,
-      "anthropic-version": "2023-06-01",
-      "content-type": "application/json",
-      "anthropic-dangerous-direct-browser-access": "true",
-    },
-    body: JSON.stringify({
-      model: game.settings.get(MODULE_ID, "model"),
-      max_tokens: 1500,
-      system: SYSTEM_PROMPT,
-      tools: [PROPOSE_TURN_TOOL],
-      tool_choice: { type: "tool", name: "propose_turn" },
-      messages: [{ role: "user", content }],
-    }),
-  });
-  if (!res.ok) {
-    let msg = `${res.status}`;
-    try { msg += `: ${(await res.json()).error?.message ?? ""}`; } catch (e) { /* ignore */ }
-    throw new Error(`Claude API error ${msg}`);
+  const model = game.settings.get(MODULE_ID, "model");
+  const send = (forced) =>
+    fetch(API_URL, {
+      method: "POST",
+      headers: {
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        "anthropic-dangerous-direct-browser-access": "true",
+      },
+      body: JSON.stringify({
+        model,
+        // Room for the models that think before answering, plus the plan itself
+        max_tokens: 8000,
+        system: SYSTEM_PROMPT,
+        tools: [PROPOSE_TURN_TOOL],
+        tool_choice: forced ? { type: "tool", name: "propose_turn" } : { type: "auto" },
+        messages: [{ role: "user", content: forced ? content : `${content}\n\nAnswer by calling the propose_turn tool.` }],
+      }),
+    });
+  const errorText = async (res) => {
+    try { return (await res.json()).error?.message ?? ""; } catch (e) { return ""; }
+  };
+
+  let forced = !forcedToolRejected.has(model);
+  let res = await send(forced);
+  if (!res.ok && forced && res.status === 400) {
+    const msg = await errorText(res);
+    if (!/tool_choice/i.test(msg)) throw new Error(`Claude API error 400: ${msg}`);
+    forcedToolRejected.add(model);
+    forced = false;
+    res = await send(false);
   }
+  if (!res.ok) throw new Error(`Claude API error ${res.status}: ${await errorText(res)}`);
+
   const data = await res.json();
-  const input = data.content?.find((c) => c.type === "tool_use")?.input;
-  if (!input) throw new Error(`No plan came back (stop reason: ${data.stop_reason ?? "unknown"}).`);
+  const input = data.content?.find((c) => c.type === "tool_use" && c.name === "propose_turn")?.input;
+  if (!input) {
+    if (data.stop_reason === "max_tokens") {
+      throw new Error("Claude ran out of room before finishing the plan. Ask again, or switch to Haiku in settings.");
+    }
+    throw new Error("Claude answered without a plan this time. Ask again.");
+  }
   return validatePlan(input, refs);
 }
 
