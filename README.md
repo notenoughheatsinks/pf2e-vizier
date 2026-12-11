@@ -76,7 +76,7 @@ In settings you can switch to "Everything" to also send exact PC HP, AC, saves a
 ## Settings (Configure Settings → PF2e Vizier)
 
 - **Claude API key**: stored only in your browser, and hidden from players.
-- **Model**: Sonnet (recommended), Haiku (fastest and cheapest) or Opus (strongest).
+- **Model**: Sonnet (recommended), Haiku (fastest and cheapest) or Opus (strongest). Sonnet 5.5 and Opus 5.5 don't accept a forced tool call, so Vizier asks them with `tool_choice: auto` and a strict tool schema instead; Haiku gets the forced call.
 - **What monsters know**: "observed" or "everything".
 - **Table guidance**: your house style, sent with every request.
 - **Open on hostile NPC turns**, **Ask automatically on major changes** (off by default), **Roll damage automatically on hits** (on by default) and **Include recent public chat**.
