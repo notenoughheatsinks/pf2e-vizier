@@ -1,0 +1,15 @@
+{
+  "_id": "L4Swpfbn4M4kwuzE",
+  "_key": "!macros!L4Swpfbn4M4kwuzE",
+  "name": "Vizier: Mob Turn (3 actions, end turn)",
+  "type": "script",
+  "img": "icons/svg/dice-target.svg",
+  "scope": "global",
+  "command": "// Runs the routine with 3 actions, then advances the combat tracker.\nif (!game.monsterAdvisor) return ui.notifications.warn(\"Vizier: this macro is for the GM, with the PF2e Vizier module enabled.\");\ngame.monsterAdvisor.mobRun(3, { endTurn: true });\n",
+  "folder": null,
+  "sort": 700000,
+  "ownership": {
+    "default": 0
+  },
+  "flags": {}
+}

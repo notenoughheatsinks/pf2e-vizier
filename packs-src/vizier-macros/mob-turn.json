@@ -1,0 +1,15 @@
+{
+  "_id": "SydfYToinji1VD9m",
+  "_key": "!macros!SydfYToinji1VD9m",
+  "name": "Vizier: Mob Turn",
+  "type": "script",
+  "img": "icons/svg/combat.svg",
+  "scope": "global",
+  "command": "// Runs the routine for the creature whose turn it is (or the selected tokens), asking how many actions.\nif (!game.monsterAdvisor) return ui.notifications.warn(\"Vizier: this macro is for the GM, with the PF2e Vizier module enabled.\");\ngame.monsterAdvisor.mobRun();\n",
+  "folder": null,
+  "sort": 300000,
+  "ownership": {
+    "default": 0
+  },
+  "flags": {}
+}

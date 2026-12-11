@@ -152,7 +152,12 @@ Hooks.once("init", () => {
 });
 
 Hooks.once("ready", () => {
-  if (game.user.isGM) game.monsterAdvisor = { open: (token) => MonsterAdvisor.open(token) };
+  if (!game.user.isGM) return;
+  game.monsterAdvisor = {
+    open: (token) => MonsterAdvisor.open(token),
+    mobSetup: (token) => mobSetup(token),
+    mobRun: (actions = null, options = {}) => mobRun(actions, options),
+  };
 });
 
 // Hide the key fields from players and mask the key for the GM
@@ -197,6 +202,7 @@ const Store = {
     const w = (all[game.world.id] ??= {});
     w.orders ??= {};
     w.combats ??= {};
+    w.routines ??= {};
     return w;
   },
   read() {
@@ -232,6 +238,8 @@ const Store = {
     Store.update((w) => { const c = Store.combat(w, combatId); c.notes = text; c.touched = Date.now(); }),
   setPlan: (combatId, tokenId, round, plan) =>
     Store.update((w) => { const c = Store.combat(w, combatId); c.plans[tokenId] = { round, plan }; c.touched = Date.now(); }),
+  routine: (actorId) => (actorId ? Store.read().routines[actorId] ?? null : null),
+  setRoutine: (actorId, cfg) => Store.update((w) => { if (cfg) w.routines[actorId] = cfg; else delete w.routines[actorId]; }),
   setRecord: (combatId, tokenId, record) =>
     Store.update((w) => { const c = Store.combat(w, combatId); c.records[tokenId] = record; c.touched = Date.now(); }),
 };
@@ -801,7 +809,11 @@ const DEGREE_LABELS = ["Critical miss", "Miss", "Hit", "Critical hit"];
  * Step status: pending → done | waiting | skipped | failed.
  */
 class TurnRunner {
-  constructor(token, plan, { autoDamage = true } = {}) {
+  /**
+   * @param {object} [options.auto]  Unattended mode (Mob Routine): instead of pausing, re-pick a target
+   *   with auto.pickTarget(step, { inReach }) or skip the step and note why.
+   */
+  constructor(token, plan, { autoDamage = true, auto = null } = {}) {
     this.token = token;
     this.plan = plan;
     this.autoDamage = autoDamage;
@@ -809,6 +821,8 @@ class TurnRunner {
     this.index = 0;
     this.attacks = 0; // attack-trait actions so far this turn (drives the multiple attack penalty)
     this.retarget = {}; // planned target id → token the GM picked instead
+    this.auto = auto;
+    this.tally = { crit: 0, hit: 0, miss: 0, critMiss: 0 };
     this.state = "ready"; // ready | running | waiting | done | stopped
   }
 
@@ -835,6 +849,22 @@ class TurnRunner {
       }
       Object.assign(step, outcome);
       onUpdate();
+      if (step.status === "waiting" && this.auto) {
+        // Unattended: try another target (in reach, if reach was the problem), else skip
+        step.tries = (step.tries ?? 0) + 1;
+        const canRetarget = (step.waitFor === "target" || step.waitFor === "retry") && step.tries <= 2;
+        const next = canRetarget ? this.auto.pickTarget?.(step, { inReach: step.waitFor === "retry" }) : null;
+        if (next) {
+          if (step.target_id) this.retarget[step.target_id] = next;
+          step.overrideTarget = next;
+          step.status = "pending";
+          continue;
+        }
+        step.status = "skipped";
+        step.result = `Skipped: ${step.result}`;
+        this.index++;
+        continue;
+      }
       if (step.status === "waiting") {
         this.state = "waiting";
         onUpdate();
@@ -940,6 +970,8 @@ class TurnRunner {
         this.attacks++;
         if (!roll) return { status: "failed", result: "The roll didn't happen (cancelled, or the target is out of range)." };
         const dos = roll.degreeOfSuccess;
+        const tallyKey = ["critMiss", "miss", "hit", "crit"][dos];
+        if (tallyKey) this.tally[tallyKey]++;
         let result = `${DEGREE_LABELS[dos] ?? "Rolled"} vs ${target.name}`;
         if (this.autoDamage && dos >= 2) {
           const params = { target, event: noDialog("damage"), mapIncreases: Math.min(mapIndex, 2) };
@@ -1028,6 +1060,274 @@ class TurnRunner {
         return this.#wait(`${step.what}: do this by hand, then Continue.`);
     }
   }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Mob Routine: the same turn, every turn, for minions                */
+/* ------------------------------------------------------------------ */
+
+const MOB_TARGETING = [
+  ["nearest", "Nearest enemy"],
+  ["spread", "Spread across enemies"],
+  ["random", "Random enemy"],
+  ["focus", "All on one enemy"],
+];
+// Basic actions offered in routines: everything the runner can do without the GM
+const MOB_BASICS = Object.keys(BASIC_ACTIONS).filter((slug) => !BASIC_ACTIONS[slug].manual);
+const titleCase = (slug) => slug.split("-").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+
+// Per-encounter memory so "spread" keeps rotating and "focus" sticks across separate turns
+const mobMemory = new Map();
+const mobMem = () => {
+  const key = game.combat?.id ?? "none";
+  if (!mobMemory.has(key)) mobMemory.set(key, { spread: 0, focus: {} });
+  return mobMemory.get(key);
+};
+
+/** Everything a routine step can be, for this creature */
+function routineChoices(a) {
+  const out = [];
+  for (const s of a.system.actions ?? []) {
+    if (s?.type !== "strike" || !s.variants?.length) continue;
+    out.push({ key: `strike:${s.slug}`, name: `Strike: ${s.label}`, cost: 1 });
+  }
+  for (const i of a.itemTypes?.action ?? []) {
+    const type = i.system.actionType?.value;
+    if (type !== "action" && type !== "free") continue;
+    out.push({ key: `ability:${i.id}`, name: i.name, cost: type === "free" ? 0 : i.system.actions?.value ?? 1 });
+  }
+  for (const sp of a.itemTypes?.spell ?? []) {
+    out.push({ key: `spell:${sp.id}`, name: `Spell: ${sp.name}`, cost: parseInt(sp.system.time?.value) || 2 });
+  }
+  for (const slug of MOB_BASICS) out.push({ key: `basic:${slug}`, name: titleCase(slug), cost: 1 });
+  return out;
+}
+
+/** A saved routine step, checked against the creature as it is now (null if it no longer exists) */
+function resolveRoutineStep(a, key) {
+  const [kind, ref] = String(key).split(/:(.*)/s);
+  const choice = routineChoices(a).find((c) => c.key === key);
+  if (!choice) return null;
+  const needsTarget = kind === "strike" || (kind === "basic" && !!BASIC_ACTIONS[ref]?.target);
+  return { key, kind, ref, cost: choice.cost, label: choice.name, needsTarget };
+}
+
+/** Turn a saved routine into a plan the TurnRunner can execute */
+function buildRoutinePlan(token, cfg, actions, target) {
+  const a = token.actor;
+  const refs = target ? { T: target.id } : {};
+  const resolved = (cfg.steps ?? []).map((st) => resolveRoutineStep(a, st.key)).filter(Boolean);
+  const steps = [];
+  const usedFree = new Set();
+  let budget = actions;
+  let i = 0;
+  let n = 0;
+  let guard = 0;
+  while (budget > 0 && resolved.length && guard++ < 12) {
+    if (i >= resolved.length) {
+      if (!cfg.repeat) break;
+      i = 0;
+    }
+    const r = resolved[i++];
+    if (r.cost > budget) continue;
+    if (r.cost === 0) {
+      if (usedFree.has(r.key)) continue;
+      usedFree.add(r.key);
+    }
+    let ref = r.ref;
+    if (["strike", "ability", "spell"].includes(r.kind)) {
+      ref = `R${++n}`;
+      refs[ref] = r.ref;
+    }
+    const aimed = r.needsTarget && target;
+    steps.push({ kind: r.kind, ref, target_id: aimed ? "T" : "", what: r.label, target: aimed ? target.name : "", actions: r.cost, note: "" });
+    budget -= r.cost;
+  }
+  return { intent: `Routine: ${steps.map((s) => s.what).join(" → ")}`, steps, refs, morale: "press the attack", narration: "" };
+}
+
+/** Pick an enemy for a mob creature, by targeting mode */
+function mobPickTarget(token, mode, { inReach = false, groupId = null } = {}) {
+  const reach = token.actor?.getReach?.({ action: "attack" }) ?? 5;
+  let enemies = relevantOthers(token, game.combat).filter(
+    (t) => isPartySide(t) && !isDown(t.actor) && !cannotTell(t.actor)
+  );
+  if (inReach) enemies = enemies.filter((t) => dist(token, t) <= reach);
+  if (!enemies.length) return null;
+  const mem = mobMem();
+  if (mode === "random") return enemies[Math.floor(Math.random() * enemies.length)];
+  if (mode === "spread") return enemies[mem.spread++ % enemies.length];
+  if (mode === "focus" && !inReach) {
+    const kept = canvas.tokens.get(mem.focus[groupId]);
+    const pick = [...game.user.targets].find((t) => enemies.includes(t))
+      ?? (kept && enemies.includes(kept) ? kept : null)
+      ?? enemies.reduce((best, e) => (dist(token, e) < dist(token, best) ? e : best));
+    mem.focus[groupId] = pick.id;
+    return pick;
+  }
+  return enemies.reduce((best, e) => (dist(token, e) < dist(token, best) ? e : best));
+}
+
+const hasRoutine = (t) => !!(t?.actor && !isDown(t.actor) && Store.routine(baseActor(t)?.id)?.steps?.length);
+
+const selectHTML = (name, options, current) =>
+  `<select name="${name}">${options
+    .map(([v, l]) => `<option value="${esc(v)}" ${String(current) === String(v) ? "selected" : ""}>${esc(l)}</option>`)
+    .join("")}</select>`;
+const formData = (form) => {
+  const FDE = foundry.applications?.ux?.FormDataExtended ?? globalThis.FormDataExtended;
+  return new FDE(form).object;
+};
+
+/** Set up (or clear) the routine for the selected creature's type */
+async function mobSetup(token) {
+  if (!game.user.isGM) return;
+  token ??= canvas.tokens.controlled[0];
+  if (!token?.actor) {
+    ui.notifications.warn("Mob Routine: select one token of the creature you want to set up.");
+    return;
+  }
+  const base = baseActor(token);
+  const saved = Store.routine(base.id) ?? {};
+  const choices = routineChoices(token.actor);
+  const stepOptions = [["", "— nothing —"], ...choices.map((c) => [c.key, `${c.name} [${c.cost}]`])];
+  let rows = "";
+  for (let n = 0; n < 4; n++) {
+    rows += `<div class="form-group"><label>Step ${n + 1}</label>${selectHTML(`step${n}`, stepOptions, saved.steps?.[n]?.key ?? "")}</div>`;
+  }
+  const content = `
+    <p>Steps run in order until the turn's actions are spent. Action costs are in [brackets]. The attack penalty applies automatically.</p>
+    ${rows}<hr>
+    <div class="form-group"><label>Default actions per turn</label>${selectHTML("actions", [[1, "1"], [2, "2"], [3, "3"]], saved.actions ?? 3)}</div>
+    <div class="form-group"><label>Targeting</label>${selectHTML("targeting", MOB_TARGETING, saved.targeting ?? "nearest")}</div>
+    <div class="form-group"><label>Repeat the routine to fill leftover actions</label>
+      <input type="checkbox" name="repeat" ${(saved.repeat ?? true) ? "checked" : ""}></div>`;
+  const { DialogV2 } = foundry.applications.api;
+  const result = await DialogV2.wait({
+    window: { title: `Mob Routine: ${base.name}` },
+    position: { width: 480 },
+    content,
+    buttons: [
+      { action: "save", label: "Save", default: true, callback: (ev, btn) => formData(btn.form) },
+      { action: "clear", label: "Clear routine" },
+      { action: "cancel", label: "Cancel" },
+    ],
+    rejectClose: false,
+  });
+  if (!result || result === "cancel") return;
+  if (result === "clear") {
+    await Store.setRoutine(base.id, null);
+    ui.notifications.info(`Mob Routine cleared for ${base.name}.`);
+    return;
+  }
+  const steps = [];
+  for (let n = 0; n < 4; n++) {
+    const key = result[`step${n}`];
+    const c = choices.find((x) => x.key === key);
+    if (c) steps.push({ key, name: c.name });
+  }
+  await Store.setRoutine(base.id, {
+    steps,
+    actions: Number(result.actions) || 3,
+    targeting: MOB_TARGETING.some(([v]) => v === result.targeting) ? result.targeting : "nearest",
+    repeat: !!result.repeat,
+  });
+  ui.notifications.info(`Mob Routine saved for ${base.name}: ${steps.map((s) => s.name).join(" → ") || "(empty)"}`);
+}
+
+/**
+ * Run routines unattended: the creature whose turn it is, or else the selected tokens.
+ * @param {number|null} actions  1–3 to skip the dialog; null to ask
+ * @param {object} [options.endTurn]  advance the combat tracker afterwards
+ */
+async function mobRun(actions = null, { endTurn = false } = {}) {
+  if (!game.user.isGM) return;
+  const current = game.combat?.combatant?.token?.object;
+  const mob = hasRoutine(current) ? [current] : canvas.tokens.controlled.filter(hasRoutine);
+  if (!mob.length) {
+    ui.notifications.warn("Mob Routine: it isn't the turn of a creature with a routine, and none are selected. Set one up with Mob Routine Setup.");
+    return;
+  }
+
+  const groups = new Map();
+  for (const t of mob) {
+    const b = baseActor(t);
+    if (!groups.has(b.id)) groups.set(b.id, { base: b, cfg: Store.routine(b.id), tokens: [] });
+    groups.get(b.id).tokens.push(t);
+  }
+
+  // How many actions each group spends this turn
+  const settings = {};
+  if (actions != null) {
+    for (const [id, g] of groups) settings[id] = { actions: Math.max(0, Math.min(3, Number(actions) || 0)), mode: g.cfg.targeting };
+  } else {
+    let rows = "";
+    for (const [id, g] of groups) {
+      const budget = actionBudget(g.tokens[0].actor);
+      const label = g.tokens.length === 1 ? g.tokens[0].name : `${g.base.name} ×${g.tokens.length}`;
+      rows += `<fieldset><legend>${esc(label)}</legend>
+        <div class="form-group"><label>Actions this turn</label>${selectHTML(`a_${id}`, [[0, "0 (skip)"], [1, "1"], [2, "2"], [3, "3"]], Math.min(g.cfg.actions ?? 3, budget.actions))}</div>
+        <div class="form-group"><label>Targeting</label>${selectHTML(`t_${id}`, MOB_TARGETING, g.cfg.targeting ?? "nearest")}</div>
+        ${budget.note ? `<p class="ma-hint">${esc(budget.note)}</p>` : ""}
+        <p class="ma-hint">${esc(g.cfg.steps.map((s) => s.name).join(" → "))}${g.cfg.repeat ? " (repeats)" : ""}</p>
+      </fieldset>`;
+    }
+    const { DialogV2 } = foundry.applications.api;
+    const form = await DialogV2.wait({
+      window: { title: "Mob Routine: run turn" },
+      position: { width: 440 },
+      content: rows,
+      buttons: [
+        { action: "run", label: "Run", default: true, callback: (ev, btn) => formData(btn.form) },
+        { action: "cancel", label: "Cancel" },
+      ],
+      rejectClose: false,
+    });
+    if (!form || form === "cancel") return;
+    for (const [id] of groups) settings[id] = { actions: Number(form[`a_${id}`]) || 0, mode: form[`t_${id}`] || "nearest" };
+  }
+
+  const summary = [];
+  const autoDamage = game.settings.get(MODULE_ID, "autoDamage");
+  for (const [id, g] of groups) {
+    const { actions: n, mode } = settings[id];
+    if (!n) continue;
+    const tally = { crit: 0, hit: 0, miss: 0, critMiss: 0 };
+    const skipped = [];
+    for (const t of g.tokens) {
+      if (isDown(t.actor)) continue;
+      const target = mobPickTarget(t, mode, { groupId: id });
+      const plan = buildRoutinePlan(t, g.cfg, n, target);
+      if (!plan.steps.length) {
+        skipped.push(`${t.name}: nothing in its routine fits ${n} action(s).`);
+        continue;
+      }
+      const runner = new TurnRunner(t, plan, {
+        autoDamage,
+        auto: { pickTarget: (step, { inReach }) => mobPickTarget(t, mode === "focus" ? "nearest" : mode, { inReach, groupId: id }) },
+      });
+      await runner.run();
+      for (const k of Object.keys(tally)) tally[k] += runner.tally[k];
+      for (const st of runner.steps) if (st.status === "skipped" || st.status === "failed") skipped.push(`${t.name}, ${st.what}: ${st.result}`);
+    }
+    const parts = [];
+    if (tally.crit) parts.push(`${tally.crit} crit`);
+    if (tally.hit) parts.push(`${tally.hit} hit`);
+    if (tally.miss) parts.push(`${tally.miss} miss`);
+    if (tally.critMiss) parts.push(`${tally.critMiss} crit miss`);
+    summary.push({ name: `${g.base.name}${g.tokens.length > 1 ? ` ×${g.tokens.length}` : ""}`, n, parts, skipped });
+  }
+
+  // Recap for you when several acted or anything was skipped
+  if (summary.length && (mob.length > 1 || summary.some((s) => s.skipped.length))) {
+    const html = summary
+      .map((s) => `<p><b>${esc(s.name)}</b> (${s.n} actions): ${esc(s.parts.join(", ") || "no attack rolls")}</p>`
+        + (s.skipped.length ? `<ul>${s.skipped.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""))
+      .join("");
+    await ChatMessage.create({ speaker: { alias: "Mob Routine" }, content: `<h3>Mob turn</h3>${html}`, whisper: [game.user.id] });
+  }
+
+  if (endTurn && current && mob.includes(current)) await game.combat.nextTurn();
 }
 
 /* ------------------------------------------------------------------ */

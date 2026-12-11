@@ -1,0 +1,15 @@
+{
+  "_id": "oM7mGsroqDAGnk9A",
+  "_key": "!macros!oM7mGsroqDAGnk9A",
+  "name": "Vizier: Mob Routine Setup",
+  "type": "script",
+  "img": "icons/svg/cog.svg",
+  "scope": "global",
+  "command": "// Select one token, then set the routine its creature type repeats every turn.\nif (!game.monsterAdvisor) return ui.notifications.warn(\"Vizier: this macro is for the GM, with the PF2e Vizier module enabled.\");\ngame.monsterAdvisor.mobSetup();\n",
+  "folder": null,
+  "sort": 200000,
+  "ownership": {
+    "default": 0
+  },
+  "flags": {}
+}

@@ -26,6 +26,22 @@ If a planned target is down or gone when its step comes up, the run pauses. Targ
 
 Roll dialogs are skipped during a run, whatever your PF2e dialog settings.
 
+## Mob Routine: the same turn, every turn (new in 0.3)
+
+For minions you don't need Claude for. The module includes a **Vizier Macros** compendium; drag these onto your hotbar or Stream Deck:
+
+| Macro | What it does |
+|---|---|
+| **Vizier: Mob Routine Setup** | Select one token, then pick up to four steps its creature type repeats each turn: Strikes, abilities, spells, or basic actions like Trip and Demoralize. Also set default actions, targeting (nearest, spread out, random, or all on one PC) and whether to repeat steps to fill leftover actions. Every copy of that creature shares the routine. |
+| **Vizier: Mob Turn** | Runs the routine for the creature whose turn it is (or the selected tokens), after asking how many actions to spend. |
+| **Vizier: Mob Turn (1, 2 or 3 actions)** | Same, with no dialog. Make it one button press per turn. |
+| **Vizier: Mob Turn (3 actions, end turn)** | Runs it, then advances the combat tracker. |
+| **Vizier: Open Advisor** | Opens the Monster Advisor window. |
+
+A mob turn uses the same runner as **Approve & run**, but it never stops to ask. If a target is down or out of reach, it picks another enemy in reach; if there's none, it skips the step. A recap of hits, misses and anything skipped is whispered to you when several creatures acted or something was skipped.
+
+From a macro or the console: `game.monsterAdvisor.mobSetup()`, `game.monsterAdvisor.mobRun(actions, { endTurn })`.
+
 ## Action counts
 
 These follow PF2e's condition rules:
@@ -45,7 +61,7 @@ You can always change the action count yourself.
 
 ## Privacy
 
-Orders, notes, plans and snapshots are stored **only in your browser** (Foundry client storage). They're never written to actors or the combat, so players' browsers never receive them. The last ten encounters are kept. The flip side: they don't follow you to a different browser or computer.
+Orders, notes, Mob Routines, plans and snapshots are stored **only in your browser** (Foundry client storage). They're never written to actors or the combat, so players' browsers never receive them. The last ten encounters are kept. The flip side: they don't follow you to a different browser or computer.
 
 ## What gets sent to Claude
 
@@ -84,11 +100,9 @@ A GitHub Actions workflow (`.github/workflows/release.yml`) builds and publishes
 
 ## Development
 
-Run the tests with `node tests/executor.test.mjs` and `node tests/privacy-and-turns.test.mjs`. They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
+Run the tests with `node tests/<name>.test.mjs` (executor, mob-routine, privacy-and-turns). They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
 
-## Also in this repo
-
-`macros/` holds the **Mob Routine** macros (Setup and Run): per-creature routines that roll Strikes with the multiple attack penalty and damage, and post ability cards.
+The macro compendium is built from the JSON files in `packs-src/` by `node tools/build-packs.mjs` (after `npm install --no-save @foundryvtt/foundryvtt-cli`). The release workflow does this automatically.
 
 ## Known limits
 
