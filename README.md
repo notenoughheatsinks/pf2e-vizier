@@ -16,13 +16,13 @@ A GM-only window for Foundry VTT (v13–v14, PF2e) that asks Claude to suggest a
 Press **Approve & run** under a plan, and Vizier works through the steps in order:
 
 - **Strikes** roll against the planned target, with the multiple attack penalty applied automatically (agile included), then roll damage on a hit or crit (you can turn that off in settings).
-- **Abilities** post their card, spend a use if they have a frequency, and apply their self-effect. Resolve saves and damage from the card as usual.
-- **Spells** are cast through the creature's spellcasting entry, spending the slot or innate use, and post their card.
-- **Trip, Grapple, Shove, Disarm, Reposition, Demoralize, Feint, Seek, Escape, Take Cover** and **Create a Diversion** roll through PF2e's own actions. Attack-trait ones use and raise the multiple attack penalty.
+- **Abilities** go through PF2e's own "use" path: they spend a use if they have a frequency and post their card. If the ability has a self-effect, apply it with the card's **Apply** button. Resolve saves and damage from the card as usual.
+- **Spells** are cast through the creature's spellcasting entry, spending the slot or innate use, and post their card. If there's no slot or use left, the step is marked as not cast.
+- **Trip, Grapple, Shove, Disarm, Reposition, Escape, Demoralize, Feint, Seek, Take Cover** and **Create a Diversion** (Gesture) roll through PF2e's own actions. Attack-trait ones use and raise the multiple attack penalty.
 - **Stand**, **Drop Prone** and **Raise a Shield** apply their effects directly.
 - **Movement** and anything else (Interact, Ready, Recall Knowledge, Sustain, or a step Claude couldn't tie to a real option) **pauses** with a note. Do it yourself, then press **Continue**.
 
-If a planned target is down or gone when its step comes up, the run pauses. Target someone else and press **Continue**, or **Skip** the step. **Stop** ends the run. When the run finishes on the creature's own turn, **End turn** advances the tracker.
+If a planned target is down or gone when its step comes up, the run pauses. Target someone else and press **Continue** (later steps aimed at the same creature switch too), or **Skip** the step. If a melee Strike or Trip/Grapple/Shove target is out of reach, the run pauses with the distance; move the token and press **Continue** to try again. **Stop** ends the run. When the run finishes on the creature's own turn, **End turn** advances the tracker.
 
 Roll dialogs are skipped during a run, whatever your PF2e dialog settings.
 

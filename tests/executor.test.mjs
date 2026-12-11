@@ -15,18 +15,21 @@ globalThis.foundry = { applications: { api: { ApplicationV2: AppV2 } }, utils: {
 const store = {}; const settings = { knowledge:"observed", guidance:"g", recentChat:false, model:"m", apiKey:"k", autoOpen:false, autoAdvise:false, autoDamage:true };
 const log = [];
 let userTarget = null;
-globalThis.game = { user:{ isGM:true, id:"gm1", name:"GM", settings:{ showCheckDialogs:true, showDamageDialogs:false }, targets:{ first:()=>userTarget } }, world:{ id:"w1" },
+globalThis.game = { messagesProxy:null, user:{ isGM:true, id:"gm1", name:"GM", settings:{ showCheckDialogs:true, showDamageDialogs:false }, targets:{ first:()=>userTarget } }, world:{ id:"w1" },
   settings:{ get:(m,k)=> k==="store" ? store.v : settings[k], set: async (m,k,v)=>{ if(k==="store") store.v = JSON.parse(JSON.stringify(v)); }, register(){} },
-  keybindings:{ register(){} }, messages:{ contents:[] }, actors:{ get:()=>null }, combat:null,
-  pf2e: { actions: Object.assign(new Map([["trip",{ use: async (o)=>log.push(["trip", o.target?.name, o.multipleAttackPenalty, o.event.shiftKey]) }],["demoralize",{ use: async (o)=>log.push(["demoralize", o.target?.name]) }]]), { raiseAShield: async ()=>log.push(["shield"]) }) } };
+  keybindings:{ register(){} }, messages:{ contents:[], get size(){ return messageCount; } }, actors:{ get:()=>null }, combat:null,
+  pf2e: { rollItemMacro: async (uuid)=>{ log.push(["use", uuid]); const it = [...items.values()].find(i => i.uuid === uuid); if (it?.system.frequency) it.system.frequency.value--; },
+    actions: Object.assign(new Map([["create-a-diversion",{ use: async (o)=>log.push(["diversion", o.variant]) }],["escape",{ use: async (o)=>log.push(["escape", o.multipleAttackPenalty]) }],["trip",{ use: async (o)=>log.push(["trip", o.target?.name, o.multipleAttackPenalty, o.event.shiftKey]) }],["demoralize",{ use: async (o)=>log.push(["demoralize", o.target?.name]) }]]), { raiseAShield: async ()=>log.push(["shield"]) }) } };
+let messageCount = 0;
 globalThis.fromUuid = async () => ({ name:"Effect: Rage", toObject(){ return { name:"Effect: Rage" }; } });
 const strike = { type:"strike", slug:"scythe", label:"Corrosive Scythe", totalModifier:24, canAttack:true, traits:[], additionalEffects:[], item:{ isRanged:false, system:{ damageRolls:{} } },
   variants:[0,1,2].map(i => ({ roll: async (o)=>{ log.push(["strike", i, o.target.name, o.event.shiftKey]); return { degreeOfSuccess: i === 0 ? 3 : i === 1 ? 2 : 1 }; } })),
   damage: async (o)=>log.push(["damage", o.target.name, o.mapIncreases, o.event.shiftKey]), critical: async (o)=>log.push(["crit-damage", o.target.name]) };
-const mess = { id:"ab1", name:"Moldy Mess", type:"action", system:{ actionType:{value:"action"}, actions:{value:2}, traits:{value:["attack"]}, frequency:{ value:1, max:1, per:"round" }, selfEffect:{ uuid:"x", name:"Rage" }, description:{value:""} },
+const mess = { id:"ab1", uuid:"Actor.G.Item.ab1", name:"Moldy Mess", type:"action", system:{ actionType:{value:"action"}, actions:{value:2}, traits:{value:["attack"]}, frequency:{ value:1, max:1, per:"round" }, selfEffect:{ uuid:"x", name:"Rage" }, description:{value:""} },
   async update(d){ this.system.frequency.value = d["system.frequency.value"]; }, async toMessage(){ log.push(["card","Moldy Mess"]); } };
 const cloud = { id:"sp1", name:"Toxic Cloud", type:"spell", rank:4, isCantrip:false, isAttack:false, traits:new Set(), system:{ time:{value:"2"}, area:null, range:{value:"120 feet"}, defense:null, location:{}, description:{value:""} },
-  get spellcasting(){ return { cast: async (sp, o)=>log.push(["cast", sp.name, o.consume]) }; } };
+  castWorks: true,
+  get spellcasting(){ const sp = this; return { cast: async (s2, o)=>{ log.push(["cast", s2.name, o.consume]); if (sp.castWorks) messageCount++; } }; } };
 const items = new Map([["ab1", mess], ["sp1", cloud]]);
 const giantActor = { type:"npc", level:15, size:"lg", traits:new Set(), alliance:"opposition",
   system:{ attributes:{ hp:{ value:150, max:197 } }, actions:[strike], movement:{ speeds:{ land:{ value:30 } } } },
@@ -92,7 +95,7 @@ await run2.run();
 check("pauses asking for a new target", run2.state === "waiting" && run2.current.waitFor === "target");
 await run2.continue();
 check("Continue without a target keeps waiting", run2.state === "waiting");
-userTarget = E;
+userTarget = E; E.center.x = 10; // within the giant's 10 ft reach
 await run2.continue();
 check("retries the Strike against the new target", log[0][2] === "Ezren" && run2.state === "done");
 
@@ -109,14 +112,50 @@ const run3 = new m.TurnRunner(G, { refs:{ A1:"ab1", P1:"sp1", S1:"scythe", E1:"K
 ]});
 await run3.run();
 console.log("  log:", JSON.stringify(log));
-check("ability posts card, spends a use, applies self-effect", log[0][0]==="card" && log[1][0]==="self-effect" && mess.system.frequency.value === 0);
-check("attack-trait ability raised MAP: Strike used variant 1", JSON.stringify(log[2]) === JSON.stringify(["strike",1,"Kyra",true]));
+check("ability goes through PF2e's own use path (spends the use; no direct effect creation)", log[0][0]==="use" && log[0][1]==="Actor.G.Item.ab1" && mess.system.frequency.value === 0 && !log.some(l => l[0]==="self-effect"));
+check("ability result tells the GM to apply its self-effect from the card", run3.steps[0].result.includes("Apply its effect"));
+check("attack-trait ability raised MAP: Strike used variant 1", JSON.stringify(log[1]) === JSON.stringify(["strike",1,"Kyra",true]));
 check("ability with no uses left fails", run3.steps[2].status === "failed");
 check("spell cast with slot consumption", log.some(l => l[0]==="cast" && l[2]===true));
 check("Stand removes prone; shield raised", log.some(l => l[0]==="decrease" && l[1]==="prone") && log.some(l => l[0]==="shield"));
 check("Recall Knowledge pauses for the GM", run3.state === "waiting" && run3.current.what === "Recall Knowledge");
 run3.stop(()=>{});
 check("Stop ends the run", run3.state === "stopped");
+
+console.log("== Debug-pass fixes ==");
+log.length = 0; K.actor.system.attributes.hp.value = 80; userTarget = null;
+K.center.x = 30; // 30 ft away, reach 10
+const run5 = new m.TurnRunner(G, { refs:{ S1:"scythe", E1:"K" }, steps:[{ kind:"strike", ref:"S1", target_id:"E1", what:"Strike", actions:1 }] });
+await run5.run();
+check("melee Strike out of reach pauses instead of rolling", run5.state === "waiting" && run5.current.waitFor === "retry" && log.length === 0);
+check("pause message gives distance and reach", run5.current.result.includes("30 ft") && run5.current.result.includes("10 ft"));
+K.center.x = 10; await run5.continue();
+check("after moving into reach, Continue retries the same Strike", log[0]?.[0] === "strike" && run5.state === "done");
+
+log.length = 0; K.actor.system.attributes.hp.value = 0; userTarget = E; E.center.x = 10;
+const run6 = new m.TurnRunner(G, { refs:{ S1:"scythe", E1:"K" }, steps:[
+  { kind:"strike", ref:"S1", target_id:"E1", what:"Strike 1", actions:1 },
+  { kind:"strike", ref:"S1", target_id:"E1", what:"Strike 2", actions:1 } ]});
+await run6.run();
+check("downed target pauses once", run6.state === "waiting" && run6.index === 0);
+await run6.continue();
+check("the new target carries over to later steps aimed at the same creature", run6.state === "done" && log.filter(l => l[0]==="strike").every(l => l[2]==="Ezren"));
+K.actor.system.attributes.hp.value = 80; E.center.x = 40;
+
+log.length = 0; userTarget = K;
+const run7 = new m.TurnRunner(G, { refs:{}, steps:[
+  { kind:"basic", ref:"create-a-diversion", what:"Create a Diversion", actions:1 },
+  { kind:"basic", ref:"escape", what:"Escape", actions:1 },
+  { kind:"basic", ref:"escape", what:"Escape", actions:1 } ]});
+await run7.run();
+check("Create a Diversion passes a variant (PF2e throws without one)", JSON.stringify(log[0]) === JSON.stringify(["diversion","gesture"]));
+check("Escape counts as an attack for MAP", JSON.stringify(log[1]) === JSON.stringify(["escape",0]) && JSON.stringify(log[2]) === JSON.stringify(["escape",1]));
+
+log.length = 0; cloud.castWorks = false;
+const run8 = new m.TurnRunner(G, { refs:{ P1:"sp1" }, steps:[{ kind:"spell", ref:"P1", what:"Toxic Cloud", actions:2 }] });
+await run8.run();
+check("spell with no slot left is reported as not cast", run8.steps[0].status === "failed" && run8.steps[0].result.includes("wasn't cast"));
+cloud.castWorks = true;
 
 console.log("== Window wiring ==");
 globalThis.game.combat = null;

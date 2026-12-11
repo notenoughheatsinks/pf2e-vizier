@@ -23,9 +23,9 @@ const BASIC_ACTIONS = {
   reposition: { attack: true, target: true },
   demoralize: { target: true },
   feint: { target: true },
-  "create-a-diversion": {},
+  "create-a-diversion": { variant: "gesture" }, // the variant any creature can use
   seek: {},
-  escape: {},
+  escape: { attack: true },
   "take-cover": {},
   "raise-a-shield": {},
   stand: {},
@@ -808,6 +808,7 @@ class TurnRunner {
     this.steps = plan.steps.map((s) => ({ ...s, status: "pending", result: "" }));
     this.index = 0;
     this.attacks = 0; // attack-trait actions so far this turn (drives the multiple attack penalty)
+    this.retarget = {}; // planned target id → token the GM picked instead
     this.state = "ready"; // ready | running | waiting | done | stopped
   }
 
@@ -855,8 +856,12 @@ class TurnRunner {
         ui.notifications.warn("Monster Advisor: target a creature first, or press Skip.");
         return;
       }
+      // Use the new target for this step and every later step aimed at the same creature
+      if (step.target_id) this.retarget[step.target_id] = picked;
       step.overrideTarget = picked;
       step.status = "pending";
+    } else if (step.waitFor === "retry") {
+      step.status = "pending"; // e.g. the GM moved it into reach; try the same step again
     } else {
       step.status = "done";
       step.result ||= "Done by hand.";
@@ -892,6 +897,8 @@ class TurnRunner {
   /** The step's target token, or a waiting outcome explaining what's needed */
   #resolveTarget(step) {
     if (step.overrideTarget && !isDown(step.overrideTarget.actor)) return { token: step.overrideTarget };
+    const swapped = this.retarget[step.target_id];
+    if (swapped?.actor && !isDown(swapped.actor)) return { token: swapped };
     const tokenId = this.plan.refs?.[step.target_id];
     const planned = tokenId ? canvas.tokens.get(tokenId) : null;
     if (planned?.actor && !isDown(planned.actor)) return { token: planned };
@@ -899,6 +906,21 @@ class TurnRunner {
     if (fallback?.actor && !isDown(fallback.actor) && !planned) return { token: fallback };
     const why = planned ? `${planned.name} is down or gone.` : "No target was chosen.";
     return { wait: this.#wait(`${why} Target a creature and press Continue, or Skip.`, "target") };
+  }
+
+  /** Pauses if a melee step's target is beyond the creature's reach */
+  #checkReach(target, weapon = null) {
+    const a = this.actor;
+    if (weapon?.isRanged) return null;
+    const reach = a.getReach?.({ action: "attack", weapon }) ?? 5;
+    let distance;
+    try {
+      distance = this.token.distanceTo(target, { reach });
+    } catch (e) {
+      return null; // can't measure; let PF2e decide
+    }
+    if (!Number.isFinite(distance) || distance <= reach) return null;
+    return this.#wait(`${target.name} is ${distance} ft away; reach is ${reach} ft. Move closer and press Continue, or Skip.`, "retry");
   }
 
   async #execute(step) {
@@ -911,6 +933,8 @@ class TurnRunner {
         if (!strike?.variants?.length) return this.#wait(`Couldn't find that Strike on ${a.name}. Do it by hand, then Continue.`);
         const { token: target, wait } = this.#resolveTarget(step);
         if (wait) return wait;
+        const tooFar = this.#checkReach(target, strike.item);
+        if (tooFar) return tooFar;
         const mapIndex = Math.min(this.attacks, strike.variants.length - 1);
         const roll = await strike.variants[mapIndex].roll({ target, event: noDialog("check") });
         this.attacks++;
@@ -929,13 +953,14 @@ class TurnRunner {
         const item = a.items.get(refs[step.ref]);
         if (!item) return this.#wait(`Couldn't find that ability on ${a.name}. Do it by hand, then Continue.`);
         const freq = item.system.frequency;
-        if (freq && (freq.value ?? 0) <= 0) return { status: "failed", result: `${item.name} has no uses left.` };
-        if (freq) await item.update({ "system.frequency.value": freq.value - 1 });
-        await item.toMessage(null, { create: true });
-        const selfEffect = item.system.selfEffect?.uuid ? await fromUuid(item.system.selfEffect.uuid) : null;
-        if (selfEffect) await a.createEmbeddedDocuments("Item", [selfEffect.toObject()]);
+        if (freq && (freq.value ?? freq.max ?? 0) <= 0) return { status: "failed", result: `${item.name} has no uses left.` };
+        // PF2e's own "use" path: spends a frequency use and posts the card, with an Apply
+        // button when the ability has a self-effect
+        const use = game.pf2e?.rollItemMacro;
+        if (typeof use === "function") await use(item.uuid);
+        else await item.toMessage(null, { create: true });
         if (item.system.traits?.value?.includes("attack")) this.attacks++;
-        const extra = selfEffect ? ` Applied ${selfEffect.name}.` : "";
+        const extra = item.system.selfEffect ? " Apply its effect from the card." : "";
         return { status: "done", result: `Card posted; resolve its saves or rolls from chat.${extra}` };
       }
 
@@ -945,7 +970,13 @@ class TurnRunner {
         if (!spell || typeof entry?.cast !== "function") {
           return this.#wait(`Couldn't cast that spell automatically. Cast it by hand, then Continue.`);
         }
+        // PF2e posts no card when there's no slot or use left, so watch for one
+        const before = game.messages.size ?? game.messages.contents?.length ?? 0;
         await entry.cast(spell, { consume: true });
+        const after = game.messages.size ?? game.messages.contents?.length ?? 0;
+        if (after <= before) {
+          return { status: "failed", result: `${spell.name} wasn't cast: no slot or use left.` };
+        }
         if (spell.isAttack || spell.traits?.has?.("attack")) this.attacks++;
         return { status: "done", result: "Cast; the card is in chat for attacks, saves and damage." };
       }
@@ -974,9 +1005,14 @@ class TurnRunner {
           const resolved = this.#resolveTarget(step);
           if (resolved.wait) return resolved.wait;
           target = resolved.token;
+          if (def.attack) {
+            const tooFar = this.#checkReach(target);
+            if (tooFar) return tooFar;
+          }
         }
         await action.use({
           actors: [a],
+          ...(def.variant ? { variant: def.variant } : {}),
           ...(target ? { target } : {}),
           event: noDialog("check"),
           ...(def.attack ? { multipleAttackPenalty: this.attacks } : {}),
