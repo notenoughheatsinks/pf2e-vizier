@@ -32,7 +32,7 @@ Roll dialogs are skipped during a run, whatever your PF2e dialog settings.
 
 **PF2e Workbench:** if Workbench's *Autoroll damage for strikes that hit* is on for the GM, Vizier leaves damage to Workbench instead of rolling it twice.
 
-## Reaction checks (new in 0.4)
+## Reaction checks (new in 0.4; player prompts in 0.5)
 
 When a run or mob turn reaches an action a PC could react to, Vizier **stops and waits for you to press Continue**. It also posts a public chat line naming who can react, so players get the prompt too. Actions nobody can react to keep the normal pace.
 
@@ -42,6 +42,18 @@ When a run or mob turn reaches an action a PC could react to, Vizier **stops and
 - **Spellcasting** and **saving throws** nearby.
 
 Demoralize, Feint and other non-attacks don't set off reactions that need an attack. Movement is already a by-hand step, so its pause just lists who can react.
+
+### Players declare their own reactions (new in 0.5)
+
+At a reaction check, each eligible PC's **logged-in owner** gets a pop-up on their own screen, with a sound. For example: *"An enemy is about to attack Kyra. Kyra can react: [Nimble Dodge] [No reaction]"*.
+
+- **Declaring** a reaction posts its card to chat and **interrupts the run**. Your window shows who declared what, so you can resolve it, then press **Continue**, or **Skip** if it stops the action.
+- **If everyone asked passes,** the run continues by itself. Closing the pop-up counts as passing.
+- **You can always Continue** without waiting for anyone, and that closes the players' pop-ups.
+- **PCs with no one logged in,** and NPC allies, stay with you. If one of them could react, the run waits for you even when every player passes.
+- **One reaction per round:** a PC who declares isn't asked again until their own turn starts. Everything resets when combat ends.
+
+Settings: **Ask players to declare reactions** and **Continue automatically when every player passes** (both on by default). The prompts use the module's own socket, so players need Vizier enabled too, which it is once it's active in the world.
 
 **Party Reactions** (the shield button in the window, or the compendium macro) lists every PC's reactions, their Trigger lines, and what Vizier thinks triggers them. Tick or untick triggers, or set a range, to correct it. Your corrections are saved privately and used from then on. Reactions are read from the sheets locally, so **reaction checks cost no Claude tokens**.
 
@@ -122,7 +134,7 @@ A GitHub Actions workflow (`.github/workflows/release.yml`) builds and publishes
 
 ## Development
 
-Run the tests with `node tests/<name>.test.mjs` (api, executor, mob-routine, privacy-and-turns, reactions). They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
+Run the tests with `node tests/<name>.test.mjs` (api, executor, mob-routine, player-prompts, privacy-and-turns, reactions). They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
 
 The macro compendium is built from the JSON files in `packs-src/` by `node tools/build-packs.mjs` (after `npm install --no-save @foundryvtt/foundryvtt-cli`). The release workflow does this automatically.
 
