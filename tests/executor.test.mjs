@@ -15,7 +15,7 @@ globalThis.foundry = { applications: { api: { ApplicationV2: AppV2 } }, utils: {
 const store = {}; const settings = { knowledge:"observed", guidance:"g", recentChat:false, model:"m", apiKey:"k", autoOpen:false, autoAdvise:false, autoDamage:true };
 const log = [];
 let userTarget = null;
-globalThis.game = { messagesProxy:null, user:{ isGM:true, id:"gm1", name:"GM", settings:{ showCheckDialogs:true, showDamageDialogs:false }, targets:{ first:()=>userTarget } }, world:{ id:"w1" },
+globalThis.game = { messagesProxy:null, user:{ isGM:true, id:"gm1", name:"GM", settings:{ showCheckDialogs:true, showDamageDialogs:false }, targets:{ first:()=>userTarget, *[Symbol.iterator](){ if (userTarget) yield userTarget; } } }, world:{ id:"w1" },
   settings:{ get:(m,k)=> k==="store" ? store.v : settings[k], set: async (m,k,v)=>{ if(k==="store") store.v = JSON.parse(JSON.stringify(v)); }, register(){} },
   keybindings:{ register(){} }, messages:{ contents:[], get size(){ return messageCount; } }, actors:{ get:()=>null }, combat:null,
   pf2e: { rollItemMacro: async (uuid)=>{ log.push(["use", uuid]); const it = [...items.values()].find(i => i.uuid === uuid); if (it?.system.frequency) it.system.frequency.value--; },
@@ -45,7 +45,14 @@ const mkToken = (id,name,actor,disp,x) => ({ id, name, actor, center:{x,y:0}, do
 const G = mkToken("G","Fungal Giant", giantActor, -1, 0);
 const K = mkToken("K","Kyra", pc("Kyra", 80), 1, 10);
 const E = mkToken("Z","Ezren", pc("Ezren", 60), 1, 40);
-globalThis.canvas = { scene:{id:"s1"}, tokens:{ placeables:[G,K,E], controlled:[], get:(id)=>[G,K,E].find(t=>t.id===id) }, grid:{ measurePath:()=>({distance:0}) } };
+const aims = [];
+globalThis.canvas = { scene:{id:"s1"}, tokens:{ placeables:[G,K,E], controlled:[], get:(id)=>[G,K,E].find(t=>t.id===id),
+  setTargets(ids){ aims.push(ids.length ? ids.map(id => this.get(id).name).join(",") : "none"); userTarget = ids.length ? this.get(ids[0]) : null; } },
+  grid:{ measurePath:()=>({distance:0}) } };
+const wbSettings = { active:false, allow:"all", strike:true };
+game.modules = { get:(id)=> id === "xdy-pf2e-workbench" ? { active: wbSettings.active } : null };
+const origGet = game.settings.get;
+game.settings.get = (m,k) => m === "xdy-pf2e-workbench" ? (k === "autoRollDamageAllow" ? wbSettings.allow : wbSettings.strike) : origGet(m,k);
 
 const src = readFileSync(ADVISOR, 'utf8') + '\nexport { buildRequest, validatePlan, TurnRunner, MonsterAdvisor };';
 const TMP = join(tmpdir(), 'advisor_test4.mjs'); writeFileSync(TMP, src);
@@ -138,6 +145,8 @@ const run6 = new m.TurnRunner(G, { refs:{ S1:"scythe", E1:"K" }, steps:[
   { kind:"strike", ref:"S1", target_id:"E1", what:"Strike 2", actions:1 } ]});
 await run6.run();
 check("downed target pauses once", run6.state === "waiting" && run6.index === 0);
+check("the pause clears targets so the GM's pick is deliberate", userTarget === null);
+userTarget = E; // the GM targets Ezren after the pause
 await run6.continue();
 check("the new target carries over to later steps aimed at the same creature", run6.state === "done" && log.filter(l => l[0]==="strike").every(l => l[2]==="Ezren"));
 K.actor.system.attributes.hp.value = 80; E.center.x = 40;
@@ -156,6 +165,40 @@ const run8 = new m.TurnRunner(G, { refs:{ P1:"sp1" }, steps:[{ kind:"spell", ref
 await run8.run();
 check("spell with no slot left is reported as not cast", run8.steps[0].status === "failed" && run8.steps[0].result.includes("wasn't cast"));
 cloud.castWorks = true;
+
+console.log("== v0.3.2: targets and pauses ==");
+K.actor.system.attributes.hp.value = 80; K.center.x = 10; E.center.x = 40;
+log.length = 0; aims.length = 0; userTarget = E; // a stale target left over from earlier
+const run9 = new m.TurnRunner(G, { refs:{ S1:"scythe", E1:"K", A1:"ab1" }, steps:[
+  { kind:"strike", ref:"S1", target_id:"E1", what:"Strike", actions:1 },
+  { kind:"ability", ref:"A1", what:"Moldy Mess", actions:2 } ]});
+mess.system.frequency.value = 1;
+await run9.run();
+console.log("  aims:", aims.join(" → "));
+check("targets cleared before the Strike, then set to exactly its target", aims[0] === "none" && aims[1] === "Kyra");
+check("the Strike rolled against the planned target, not the stale one", log.find(l => l[0]==="strike")?.[2] === "Kyra");
+check("cleared again before the next action (an ability with no target)", aims[2] === "none" && aims[3] === "none");
+check("cleared when the run ends", aims.at(-1) === "none" && userTarget === null);
+
+log.length = 0; aims.length = 0; userTarget = K; // stale target, but this step has none planned
+const run10 = new m.TurnRunner(G, { refs:{ S1:"scythe" }, steps:[{ kind:"strike", ref:"S1", what:"Strike", actions:1 }] });
+await run10.run();
+check("a Strike with no planned target pauses instead of hitting whatever was targeted", run10.state === "waiting" && log.length === 0 && userTarget === null);
+
+log.length = 0; wbSettings.active = true;
+const run11 = new m.TurnRunner(G, { refs:{ S1:"scythe", E1:"K" }, steps:[{ kind:"strike", ref:"S1", target_id:"E1", what:"Strike", actions:1 }] });
+await run11.run();
+check("with Workbench auto-damage on, Vizier doesn't roll damage too", !log.some(l => l[0].includes("damage")) && run11.steps[0].result.includes("Workbench"));
+wbSettings.allow = "players"; log.length = 0;
+const run12 = new m.TurnRunner(G, { refs:{ S1:"scythe", E1:"K" }, steps:[{ kind:"strike", ref:"S1", target_id:"E1", what:"Strike", actions:1 }] });
+await run12.run();
+check("Workbench set to players only: Vizier rolls the GM's damage", log.some(l => l[0].includes("damage")));
+wbSettings.active = false; wbSettings.allow = "all";
+
+log.length = 0;
+const run13 = new m.TurnRunner(G, { refs:{ S1:"scythe", E1:"K" }, steps:[1,2,3].map(i => ({ kind:"strike", ref:"S1", target_id:"E1", what:`Strike ${i}`, actions:1 })) }, { delayMs: 60 });
+const t0 = Date.now(); await run13.run(); const elapsed = Date.now() - t0;
+check(`pauses between actions, not before the first or after the last (${elapsed} ms for 3 actions at 60 ms)`, elapsed >= 115 && elapsed < 300);
 
 console.log("== Window wiring ==");
 globalThis.game.combat = null;

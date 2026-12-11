@@ -137,6 +137,12 @@ Hooks.once("init", () => {
     hint: "When a monster's turn opens and something important changed (or it's the creature's first turn on record), ask right away. Each request uses a little API credit.",
     scope: "world", config: true, restricted: true, type: Boolean, default: false,
   });
+  reg("actionDelay", {
+    name: "Pause between actions (seconds)",
+    hint: "When running a plan or a mob turn, wait this long between actions so everyone can follow along (and other modules, like PF2e Workbench's auto damage, can finish). 0 for no pause.",
+    scope: "world", config: true, restricted: true, type: Number, default: 3,
+    range: { min: 0, max: 10, step: 0.5 },
+  });
   reg("autoDamage", {
     name: "Roll damage automatically on hits",
     hint: "When you run a plan, Strikes that hit or crit roll their damage right away.",
@@ -828,6 +834,33 @@ const noDialog = (kind) =>
     shiftKey: !!game.user.settings?.[kind === "damage" ? "showDamageDialogs" : "showCheckDialogs"],
   });
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const actionDelayMs = () => Math.max(0, Number(game.settings.get(MODULE_ID, "actionDelay")) || 0) * 1000;
+
+/** Make the GM's targets exactly this token (or nothing), so no roll or module uses a stale target */
+function aimAt(token) {
+  const ids = token ? [token.id] : [];
+  try {
+    if (typeof canvas.tokens?.setTargets === "function") {
+      canvas.tokens.setTargets(ids, { mode: "replace" });
+      return;
+    }
+  } catch (e) { /* fall back to the older per-token API */ }
+  for (const t of [...(game.user.targets ?? [])]) t.setTarget?.(false, { releaseOthers: false, groupSelection: true });
+  token?.setTarget?.(true, { releaseOthers: true, groupSelection: false });
+}
+
+/** PF2e Workbench rolls Strike damage itself when its auto-roll setting is on for the GM */
+function workbenchRollsStrikeDamage() {
+  try {
+    if (!game.modules.get("xdy-pf2e-workbench")?.active) return false;
+    const allow = game.settings.get("xdy-pf2e-workbench", "autoRollDamageAllow");
+    return ["all", "gm"].includes(allow) && !!game.settings.get("xdy-pf2e-workbench", "autoRollDamageForStrike");
+  } catch (e) {
+    return false;
+  }
+}
+
 const DEGREE_LABELS = ["Critical miss", "Miss", "Hit", "Critical hit"];
 
 /**
@@ -840,7 +873,7 @@ class TurnRunner {
    * @param {object} [options.auto]  Unattended mode (Mob Routine): instead of pausing, re-pick a target
    *   with auto.pickTarget(step, { inReach }) or skip the step and note why.
    */
-  constructor(token, plan, { autoDamage = true, auto = null } = {}) {
+  constructor(token, plan, { autoDamage = true, auto = null, delayMs = 0 } = {}) {
     this.token = token;
     this.plan = plan;
     this.autoDamage = autoDamage;
@@ -849,6 +882,7 @@ class TurnRunner {
     this.attacks = 0; // attack-trait actions so far this turn (drives the multiple attack penalty)
     this.retarget = {}; // planned target id → token the GM picked instead
     this.auto = auto;
+    this.delayMs = delayMs;
     this.tally = { crit: 0, hit: 0, miss: 0, critMiss: 0 };
     this.state = "ready"; // ready | running | waiting | done | stopped
   }
@@ -865,8 +899,13 @@ class TurnRunner {
     if (this.state === "running" || this.state === "done" || this.state === "stopped") return;
     this.state = "running";
     onUpdate();
+    let acted = false;
     while (this.index < this.steps.length) {
       const step = this.steps[this.index];
+      // Pause between actions (not before the first, and not on a retry of the same step)
+      if (acted && this.delayMs && !step.retrying) await sleep(this.delayMs);
+      acted = false;
+      step.retrying = false;
       let outcome;
       try {
         outcome = await this.#execute(step);
@@ -875,6 +914,7 @@ class TurnRunner {
         outcome = { status: "failed", result: err.message ?? String(err) };
       }
       Object.assign(step, outcome);
+      if (step.status === "done" || step.status === "failed") acted = true;
       onUpdate();
       if (step.status === "waiting" && this.auto) {
         // Unattended: try another target (in reach, if reach was the problem), else skip
@@ -885,6 +925,7 @@ class TurnRunner {
           if (step.target_id) this.retarget[step.target_id] = next;
           step.overrideTarget = next;
           step.status = "pending";
+          step.retrying = true;
           continue;
         }
         step.status = "skipped";
@@ -893,12 +934,15 @@ class TurnRunner {
         continue;
       }
       if (step.status === "waiting") {
+        // Clear targets so whatever the GM targets next is a fresh, deliberate pick
+        if (step.waitFor === "target") aimAt(null);
         this.state = "waiting";
         onUpdate();
         return;
       }
       this.index++;
     }
+    aimAt(null);
     this.state = "done";
     onUpdate();
   }
@@ -917,8 +961,10 @@ class TurnRunner {
       if (step.target_id) this.retarget[step.target_id] = picked;
       step.overrideTarget = picked;
       step.status = "pending";
+      step.retrying = true;
     } else if (step.waitFor === "retry") {
       step.status = "pending"; // e.g. the GM moved it into reach; try the same step again
+      step.retrying = true;
     } else {
       step.status = "done";
       step.result ||= "Done by hand.";
@@ -941,6 +987,7 @@ class TurnRunner {
   stop(onUpdate) {
     if (this.state === "running") return;
     for (const s of this.steps.slice(this.index)) if (s.status === "pending" || s.status === "waiting") s.status = "skipped";
+    aimAt(null);
     this.state = "stopped";
     onUpdate();
   }
@@ -959,10 +1006,18 @@ class TurnRunner {
     const tokenId = this.plan.refs?.[step.target_id];
     const planned = tokenId ? canvas.tokens.get(tokenId) : null;
     if (planned?.actor && !isDown(planned.actor)) return { token: planned };
-    const fallback = game.user.targets.first();
-    if (fallback?.actor && !isDown(fallback.actor) && !planned) return { token: fallback };
+    // No fallback to the GM's current targets: they may be left over from an earlier step
     const why = planned ? `${planned.name} is down or gone.` : "No target was chosen.";
     return { wait: this.#wait(`${why} Target a creature and press Continue, or Skip.`, "target") };
+  }
+
+  /** The step's intended target if it has one and it's still up; never pauses */
+  #plannedTarget(step) {
+    if (step.overrideTarget && !isDown(step.overrideTarget.actor)) return step.overrideTarget;
+    const swapped = this.retarget[step.target_id];
+    if (swapped?.actor && !isDown(swapped.actor)) return swapped;
+    const planned = canvas.tokens.get(this.plan.refs?.[step.target_id] ?? "");
+    return planned?.actor && !isDown(planned.actor) ? planned : null;
   }
 
   /** Pauses if a melee step's target is beyond the creature's reach */
@@ -983,6 +1038,8 @@ class TurnRunner {
   async #execute(step) {
     const a = this.actor;
     const refs = this.plan.refs ?? {};
+    // Start every step with no targets; steps that have one aim at it explicitly below
+    aimAt(null);
     switch (step.kind) {
       case "strike": {
         const slug = refs[step.ref];
@@ -992,6 +1049,7 @@ class TurnRunner {
         if (wait) return wait;
         const tooFar = this.#checkReach(target, strike.item);
         if (tooFar) return tooFar;
+        aimAt(target);
         const mapIndex = Math.min(this.attacks, strike.variants.length - 1);
         const roll = await strike.variants[mapIndex].roll({ target, event: noDialog("check") });
         this.attacks++;
@@ -1000,7 +1058,9 @@ class TurnRunner {
         const tallyKey = ["critMiss", "miss", "hit", "crit"][dos];
         if (tallyKey) this.tally[tallyKey]++;
         let result = `${DEGREE_LABELS[dos] ?? "Rolled"} vs ${target.name}`;
-        if (this.autoDamage && dos >= 2) {
+        if (dos >= 2 && workbenchRollsStrikeDamage()) {
+          result += ", damage rolled by PF2e Workbench";
+        } else if (this.autoDamage && dos >= 2) {
           const params = { target, event: noDialog("damage"), mapIncreases: Math.min(mapIndex, 2) };
           await (dos === 3 ? strike.critical?.(params) : strike.damage?.(params));
           result += ", damage rolled";
@@ -1011,6 +1071,7 @@ class TurnRunner {
       case "ability": {
         const item = a.items.get(refs[step.ref]);
         if (!item) return this.#wait(`Couldn't find that ability on ${a.name}. Do it by hand, then Continue.`);
+        aimAt(this.#plannedTarget(step));
         const freq = item.system.frequency;
         if (freq && (freq.value ?? freq.max ?? 0) <= 0) return { status: "failed", result: `${item.name} has no uses left.` };
         // PF2e's own "use" path: spends a frequency use and posts the card, with an Apply
@@ -1029,6 +1090,7 @@ class TurnRunner {
         if (!spell || typeof entry?.cast !== "function") {
           return this.#wait(`Couldn't cast that spell automatically. Cast it by hand, then Continue.`);
         }
+        aimAt(this.#plannedTarget(step));
         // PF2e posts no card when there's no slot or use left, so watch for one
         const before = game.messages.size ?? game.messages.contents?.length ?? 0;
         await entry.cast(spell, { consume: true });
@@ -1068,6 +1130,7 @@ class TurnRunner {
             const tooFar = this.#checkReach(target);
             if (tooFar) return tooFar;
           }
+          aimAt(target);
         }
         await action.use({
           actors: [a],
@@ -1316,6 +1379,7 @@ async function mobRun(actions = null, { endTurn = false } = {}) {
 
   const summary = [];
   const autoDamage = game.settings.get(MODULE_ID, "autoDamage");
+  let actedYet = false;
   for (const [id, g] of groups) {
     const { actions: n, mode } = settings[id];
     if (!n) continue;
@@ -1329,8 +1393,11 @@ async function mobRun(actions = null, { endTurn = false } = {}) {
         skipped.push(`${t.name}: nothing in its routine fits ${n} action(s).`);
         continue;
       }
+      if (actedYet) await sleep(actionDelayMs()); // pause between creatures, too
+      actedYet = true;
       const runner = new TurnRunner(t, plan, {
         autoDamage,
+        delayMs: actionDelayMs(),
         auto: { pickTarget: (step, { inReach }) => mobPickTarget(t, mode === "focus" ? "nearest" : mode, { inReach, groupId: id }) },
       });
       await runner.run();
@@ -1726,7 +1793,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     if (!plan || !this.token) return;
     let run = this.runs.get(this.turnKey);
     if (!run || run.state === "ready") {
-      run = new TurnRunner(this.token, plan, { autoDamage: game.settings.get(MODULE_ID, "autoDamage") });
+      run = new TurnRunner(this.token, plan, { autoDamage: game.settings.get(MODULE_ID, "autoDamage"), delayMs: actionDelayMs() });
       this.runs.set(this.turnKey, run);
     }
     await run.run(() => this.render());
