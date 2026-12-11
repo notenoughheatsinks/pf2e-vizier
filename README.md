@@ -32,6 +32,21 @@ Roll dialogs are skipped during a run, whatever your PF2e dialog settings.
 
 **PF2e Workbench:** if Workbench's *Autoroll damage for strikes that hit* is on for the GM, Vizier leaves damage to Workbench instead of rolling it twice.
 
+## Reaction checks (new in 0.4)
+
+When a run or mob turn reaches an action a PC could react to, Vizier **stops and waits for you to press Continue**. It also posts a public chat line naming who can react, so players get the prompt too. Actions nobody can react to keep the normal pace.
+
+- **Being attacked or damaged:** Nimble Dodge, Shield Block. Shield Block only counts while that PC's shield is raised and not broken.
+- **An ally being hit:** Retributive Strike and other champion's-aura reactions use the champion's **current** aura size from their sheet, so Expand Aura counts and a switched-off aura doesn't. Vizier checks that both the ally and the monster are inside the aura, and notes whether the monster is also in the champion's reach (needed for the Strike part).
+- **Moving or manipulating nearby, or a ranged attack:** Reactive Strike, checked against that PC's reach.
+- **Spellcasting** and **saving throws** nearby.
+
+Demoralize, Feint and other non-attacks don't set off reactions that need an attack. Movement is already a by-hand step, so its pause just lists who can react.
+
+**Party Reactions** (the shield button in the window, or the compendium macro) lists every PC's reactions, their Trigger lines, and what Vizier thinks triggers them. Tick or untick triggers, or set a range, to correct it. Your corrections are saved privately and used from then on. Reactions are read from the sheets locally, so **reaction checks cost no Claude tokens**.
+
+Settings: **Reaction checks** (on by default) and **Announce reaction checks in chat** (on by default). The chat line shows the monster's name only if its nameplate is visible to players.
+
 ## Mob Routine: the same turn, every turn (new in 0.3)
 
 For minions you don't need Claude for. The module includes a **Vizier Macros** compendium; drag these onto your hotbar or Stream Deck:
@@ -43,8 +58,9 @@ For minions you don't need Claude for. The module includes a **Vizier Macros** c
 | **Vizier: Mob Turn (1, 2 or 3 actions)** | Same, with no dialog. Make it one button press per turn. |
 | **Vizier: Mob Turn (3 actions, end turn)** | Runs it, then advances the combat tracker. |
 | **Vizier: Open Advisor** | Opens the Monster Advisor window. |
+| **Vizier: Party Reactions** | Lists every PC's reactions and what triggers them; correct any Vizier got wrong. |
 
-A mob turn uses the same runner as **Approve & run**, but it never stops to ask. If a target is down or out of reach, it picks another enemy in reach; if there's none, it skips the step. A recap of hits, misses and anything skipped is whispered to you when several creatures acted or something was skipped.
+A mob turn uses the same runner as **Approve & run**, but it doesn't wait in a window. Reaction checks pop up a small dialog (Continue or Skip this action). If a target is down or out of reach, it picks another enemy in reach; if there's none, it skips the step. A recap of hits, misses and anything skipped is whispered to you when several creatures acted or something was skipped.
 
 From a macro or the console: `game.monsterAdvisor.mobSetup()`, `game.monsterAdvisor.mobRun(actions, { endTurn })`.
 
@@ -67,7 +83,7 @@ You can always change the action count yourself.
 
 ## Privacy
 
-Orders, notes, Mob Routines, plans and snapshots are stored **only in your browser** (Foundry client storage). They're never written to actors or the combat, so players' browsers never receive them. The last ten encounters are kept. The flip side: they don't follow you to a different browser or computer.
+Orders, notes, Mob Routines, reaction corrections, plans and snapshots are stored **only in your browser** (Foundry client storage). They're never written to actors or the combat, so players' browsers never receive them. The last ten encounters are kept. The flip side: they don't follow you to a different browser or computer.
 
 ## What gets sent to Claude
 
@@ -106,7 +122,7 @@ A GitHub Actions workflow (`.github/workflows/release.yml`) builds and publishes
 
 ## Development
 
-Run the tests with `node tests/<name>.test.mjs` (executor, mob-routine, privacy-and-turns). They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
+Run the tests with `node tests/<name>.test.mjs` (api, executor, mob-routine, privacy-and-turns, reactions). They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
 
 The macro compendium is built from the JSON files in `packs-src/` by `node tools/build-packs.mjs` (after `npm install --no-save @foundryvtt/foundryvtt-cli`). The release workflow does this automatically.
 
