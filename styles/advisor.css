@@ -1,0 +1,40 @@
+.pf2e-monster-advisor .window-content { padding: 8px; }
+.pf2e-monster-advisor .ma { display: flex; flex-direction: column; gap: 6px; }
+.pf2e-monster-advisor .ma label { font-weight: bold; font-size: 0.9em; }
+.pf2e-monster-advisor .ma label small { font-weight: normal; opacity: 0.7; }
+.pf2e-monster-advisor .ma textarea { width: 100%; resize: vertical; font-family: inherit; }
+
+.pf2e-monster-advisor .ma-head { display: flex; gap: 8px; align-items: center; }
+.pf2e-monster-advisor .ma-head img { width: 48px; height: 48px; border: none; object-fit: contain; }
+.pf2e-monster-advisor .ma-head div { flex: 1; }
+.pf2e-monster-advisor .ma-head h2 { margin: 0; font-size: 1.2em; border: none; }
+.pf2e-monster-advisor .ma-head p { margin: 0; font-size: 0.85em; opacity: 0.8; }
+.pf2e-monster-advisor .ma-icon { flex: 0 0 auto; width: 32px; }
+
+.pf2e-monster-advisor .ma-row { display: flex; align-items: center; gap: 8px; }
+.pf2e-monster-advisor .ma-row select { width: 64px; }
+
+.pf2e-monster-advisor .ma-changes { border: 1px solid rgba(128, 128, 128, 0.4); border-radius: 4px; padding: 4px 8px; font-size: 0.9em; }
+.pf2e-monster-advisor .ma-changes ul { margin: 4px 0; padding-left: 1.2em; }
+.pf2e-monster-advisor .ma-changes p { margin: 4px 0; }
+.pf2e-monster-advisor .ma-changes-head { display: flex; align-items: center; gap: 6px; }
+.pf2e-monster-advisor .ma-last { opacity: 0.85; }
+
+.pf2e-monster-advisor .ma-notes summary { cursor: pointer; font-weight: bold; font-size: 0.9em; }
+.pf2e-monster-advisor .ma-notes[open] { display: flex; flex-direction: column; gap: 4px; }
+
+.pf2e-monster-advisor .ma-buttons { display: flex; gap: 6px; }
+.pf2e-monster-advisor .ma-buttons button { flex: 1; }
+.pf2e-monster-advisor .ma-advise { font-size: 1.05em; }
+.pf2e-monster-advisor .ma-error { color: #d33; }
+
+.pf2e-monster-advisor .ma-badge { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 0.8em; font-weight: normal; background: rgba(128, 128, 128, 0.25); }
+.pf2e-monster-advisor .ma-major { background: rgba(200, 60, 40, 0.35); }
+
+.pf2e-monster-advisor .ma-result { border-top: 1px solid rgba(128, 128, 128, 0.5); padding-top: 6px; }
+.pf2e-monster-advisor .ma-intent { margin: 0 0 4px; }
+.pf2e-monster-advisor .ma-steps { margin: 4px 0; padding-left: 1.4em; }
+.pf2e-monster-advisor .ma-steps li { margin-bottom: 3px; }
+.pf2e-monster-advisor .ma-note { font-size: 0.85em; opacity: 0.8; }
+.pf2e-monster-advisor .ma-why, .pf2e-monster-advisor .ma-alt { font-size: 0.9em; margin: 4px 0; }
+.pf2e-monster-advisor .ma-narration { font-style: italic; border-left: 3px solid #6a3; margin: 6px 0; padding-left: 8px; }
