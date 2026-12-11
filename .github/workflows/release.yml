@@ -1,7 +1,9 @@
-# Publishes a Foundry-installable release whenever a version tag (v0.2.0, v0.3.1, ...) is pushed.
+# Builds a Foundry-installable release for a version tag (v0.2.0, v0.3.1, ...).
 #
-# To release:  bump "version" in module.json, commit, then
-#   git tag v<version> && git push origin v<version>
+# To release, bump "version" in module.json, commit, then either:
+#   - push a tag:  git tag v<version> && git push origin v<version>
+#   - or on GitHub: Releases > Draft a new release > new tag v<version> on main > Publish
+# Either way, module.json and module.zip get attached to the release.
 #
 # Foundry installs from:
 #   https://github.com/<owner>/pf2e-vizier/releases/latest/download/module.json
@@ -11,6 +13,13 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
+
+# A release made on GitHub can fire both triggers; run them one at a time
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -20,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ github.event.release.tag_name || github.ref_name }}
       REPO: ${{ github.repository }}
     steps:
       - name: Get the tagged source
@@ -53,4 +62,9 @@ jobs:
           zip -r ../module.zip $FILES
 
       - name: Publish the release
-        run: gh release create "$TAG" module.json module.zip --repo "$REPO" --title "$TAG" --generate-notes
+        run: |
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" module.json module.zip --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" module.json module.zip --repo "$REPO" --title "$TAG" --generate-notes
+          fi

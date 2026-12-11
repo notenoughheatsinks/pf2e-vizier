@@ -64,7 +64,7 @@ While the repo is private, The Forge can't download it. Test locally by copying 
 A GitHub Actions workflow (`.github/workflows/release.yml`) builds and publishes the release:
 
 1. Bump `version` in `module.json` (for example to `0.2.1`) and commit.
-2. Tag and push: `git tag v0.2.1 && git push origin main v0.2.1`
+2. Either tag and push (`git tag v0.2.1 && git push origin main v0.2.1`), or on GitHub go to **Releases → Draft a new release**, type `v0.2.1` as a new tag on `main`, and **Publish**.
 3. The workflow checks that the tag matches the version, builds `module.zip`, and publishes a release with `module.json` and `module.zip` attached. In Foundry, **Check for Updates** then finds the new version.
 
 ## Also in this repo
