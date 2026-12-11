@@ -1,0 +1,15 @@
+{
+  "_id": "TgllwvFn22Csf8VF",
+  "_key": "!macros!TgllwvFn22Csf8VF",
+  "name": "Vizier: Party Reactions",
+  "type": "script",
+  "img": "icons/svg/shield.svg",
+  "scope": "global",
+  "command": "// Shows each PC's reactions and what Vizier thinks triggers them; correct any that are wrong.\nif (!game.monsterAdvisor) return ui.notifications.warn(\"Vizier: this macro is for the GM, with the PF2e Vizier module enabled.\");\ngame.monsterAdvisor.reactions();\n",
+  "folder": null,
+  "sort": 800000,
+  "ownership": {
+    "default": 0
+  },
+  "flags": {}
+}

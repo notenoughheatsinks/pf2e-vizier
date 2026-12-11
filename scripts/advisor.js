@@ -143,6 +143,16 @@ Hooks.once("init", () => {
     scope: "world", config: true, restricted: true, type: Number, default: 3,
     range: { min: 0, max: 10, step: 0.5 },
   });
+  reg("reactionChecks", {
+    name: "Reaction checks",
+    hint: "When running a plan or a mob turn, stop before any action a PC could react to (Shield Block, Reactive Strike, Retributive Strike, ...) and wait for you to press Continue. Checked locally; nothing is sent to Claude.",
+    scope: "world", config: true, restricted: true, type: Boolean, default: true,
+  });
+  reg("announceReactions", {
+    name: "Announce reaction checks in chat",
+    hint: "Post a public line naming the PCs who can react, so players get the prompt too. The monster's name is shown only if its nameplate is visible to players.",
+    scope: "world", config: true, restricted: true, type: Boolean, default: true,
+  });
   reg("autoDamage", {
     name: "Roll damage automatically on hits",
     hint: "When you run a plan, Strikes that hit or crit roll their damage right away.",
@@ -168,6 +178,7 @@ Hooks.once("ready", () => {
     open: (token) => MonsterAdvisor.open(token),
     mobSetup: (token) => mobSetup(token),
     mobRun: (actions = null, options = {}) => mobRun(actions, options),
+    reactions: () => reactionsPanel(),
   };
 });
 
@@ -214,6 +225,7 @@ const Store = {
     w.orders ??= {};
     w.combats ??= {};
     w.routines ??= {};
+    w.reactions ??= {};
     return w;
   },
   read() {
@@ -250,6 +262,9 @@ const Store = {
   setPlan: (combatId, tokenId, round, plan) =>
     Store.update((w) => { const c = Store.combat(w, combatId); c.plans[tokenId] = { round, plan }; c.touched = Date.now(); }),
   routine: (actorId) => (actorId ? Store.read().routines[actorId] ?? null : null),
+  reactionOverrides: (actorId) => Store.read().reactions[actorId] ?? {},
+  setReactionOverrides: (actorId, map) =>
+    Store.update((w) => { if (map && Object.keys(map).length) w.reactions[actorId] = map; else delete w.reactions[actorId]; }),
   setRoutine: (actorId, cfg) => Store.update((w) => { if (cfg) w.routines[actorId] = cfg; else delete w.routines[actorId]; }),
   setRecord: (combatId, tokenId, record) =>
     Store.update((w) => { const c = Store.combat(w, combatId); c.records[tokenId] = record; c.touched = Date.now(); }),
@@ -863,6 +878,234 @@ function workbenchRollsStrikeDamage() {
 
 const DEGREE_LABELS = ["Critical miss", "Miss", "Hit", "Critical hit"];
 
+/* ------------------------------------------------------------------ */
+/*  Reaction checks (local only: nothing here is sent to Claude)       */
+/* ------------------------------------------------------------------ */
+
+const REACTION_CATEGORIES = {
+  attacked: "It's attacked or targeted",
+  damaged: "It takes damage",
+  ally: "An ally is attacked or damaged",
+  provoke: "An enemy nearby moves or uses a manipulate action",
+  ranged: "An enemy nearby makes a ranged attack",
+  spell: "An enemy nearby casts a spell",
+  save: "It rolls or fails a saving throw",
+};
+
+/** The Trigger line of a reaction, as plain text */
+function triggerText(item) {
+  const text = clean(item.system?.description?.value, 3000);
+  const m = text.match(/Trigger\s*:?\s*(.+?)(?=\s(?:Requirements?|Effect|Frequency)\b|$)/i);
+  return (m?.[1] ?? text).trim().slice(0, 300);
+}
+
+/** Best guess at what triggers a reaction, from its Trigger text */
+function detectReaction(trigger) {
+  const t = trigger.toLowerCase();
+  const cats = new Set();
+  const mentionsAlly = /\ball(y|ies)\b|another creature/.test(t);
+  if (/targets? you\b|you are targeted|attack roll against you|attacks? you\b|hits you\b|you are (critically )?hit|you with an? (attack|strike)/.test(t)) cats.add("attacked");
+  if (/would take (\w+ )*damage|damages you\b|you take (\w+ )*damage|deals? damage to you/.test(t)) cats.add("damaged");
+  if (mentionsAlly && /attack|strike|damage|target|hit|grab|restrain/.test(t)) cats.add("ally");
+  if (/manipulate action|move action|leaves? a square|uses a move/.test(t)) cats.add("provoke");
+  if (/ranged attack/.test(t)) cats.add("ranged");
+  if (/cast(s|ing)? a spell/.test(t)) cats.add("spell");
+  if (/saving throw/.test(t)) cats.add("save");
+  return {
+    cats: [...cats],
+    range: Number(t.match(/within (\d+) (?:feet|foot)/)?.[1]) || null,
+    // Champion reactions: the ally (and the enemy, if "both") must be in the champion's aura
+    aura: /champion's aura/.test(t),
+    both: /\bboth\b/.test(t),
+  };
+}
+
+const reactionCache = new Map();
+/** A creature's reactions, with any of the GM's corrections applied */
+function reactionsOf(actor) {
+  const overrides = Store.reactionOverrides(actor.id);
+  return (actor.items ?? [])
+    .filter((i) => i.system?.actionType?.value === "reaction")
+    .map((i) => {
+      const key = `${i.uuid}|${i._stats?.modifiedTime ?? 0}`;
+      let auto = reactionCache.get(key);
+      if (!auto) {
+        const trigger = triggerText(i);
+        auto = { trigger, ...detectReaction(trigger) };
+        reactionCache.set(key, auto);
+      }
+      const o = overrides[i.id];
+      return {
+        id: i.id,
+        name: i.name,
+        trigger: auto.trigger,
+        aura: auto.aura,
+        both: auto.both,
+        auto: { cats: auto.cats, range: auto.range },
+        cats: o?.cats ?? auto.cats,
+        range: o?.range !== undefined ? o.range : auto.range,
+        edited: !!o,
+      };
+    });
+}
+
+/** Radius of a champion's aura right now (null if they have none, or it's switched off) */
+const championAura = (actor) => actor?.auras?.get?.("champions-aura")?.radius ?? null;
+
+/**
+ * Party creatures who could react to what the monster is about to do.
+ * @param {object} act  { target, attack, ranged, provoke, spell, save }
+ * @returns {{token, names: string[]}[]}
+ */
+function reactionWatchers(monster, act) {
+  const party = relevantOthers(monster, game.combat).filter((t) => isPartySide(t) && !isDown(t.actor));
+  const out = [];
+  for (const pc of party) {
+    const reach = pc.actor.getReach?.({ action: "attack" }) ?? 5;
+    const toMonster = dist(pc, monster);
+    const names = [];
+    for (const r of reactionsOf(pc.actor)) {
+      const has = (c) => r.cats.includes(c);
+      let ok = false;
+      let note = "";
+      const trig = (r.trigger ?? "").toLowerCase();
+      // e.g. Shield Block: "While you have your shield raised" — skip it when the shield is down
+      const shield = pc.actor.attributes?.shield;
+      if (/shield raised/.test(trig) && !(shield?.raised && !shield.broken && !shield.destroyed)) continue;
+      // Reactions to being attacked/targeted/damaged. A non-attack (Demoralize) only counts
+      // for triggers that don't specifically need an attack.
+      if (act.target === pc) {
+        if (act.attack && (has("attacked") || has("damaged"))) ok = true;
+        else if (act.targeted && has("attacked") && !/attack|strike/.test(trig)) ok = true;
+        else if (act.mayDamage && !act.attack && has("damaged")) ok = true;
+      }
+      // Reactions to an ally being attacked or damaged
+      if (!ok && has("ally") && act.mayDamage) {
+        const allies = act.target && act.target !== pc ? [act.target]
+          : act.area ? relevantOthers(monster, game.combat).filter((t) => t !== pc && isPartySide(t) && !isDown(t.actor) && dist(monster, t) <= 30)
+          : [];
+        const radius = r.aura ? championAura(pc.actor) : r.range ?? 30;
+        if (radius != null && allies.some((al) => dist(pc, al) <= radius) && (!r.both || toMonster <= radius)) {
+          ok = true;
+          if (r.aura) note = toMonster <= reach ? "enemy in reach: can also Strike" : "enemy out of reach: no Strike";
+        }
+      }
+      const near = (ft) => toMonster <= (ft ?? reach);
+      if (!ok && act.provoke && has("provoke") && near(r.range)) ok = true;
+      if (!ok && act.ranged && (has("ranged") || has("provoke")) && near(r.range)) ok = true;
+      if (!ok && act.spell && has("spell") && near(r.range ?? 60)) ok = true;
+      if (!ok && act.save && has("save") && toMonster <= 120) ok = true;
+      if (ok) names.push(note ? `${r.name} (${note})` : r.name);
+    }
+    if (names.length) out.push({ token: pc, names });
+  }
+  return out;
+}
+
+/** What a step does, in the terms reaction triggers use */
+function describeAct(step, item, target) {
+  const traits = new Set(item?.system?.traits?.value ?? (item?.traits ? [...item.traits] : []));
+  switch (step.kind) {
+    case "strike":
+      return { target, attack: true, mayDamage: true, ranged: !!item?.isRanged };
+    case "basic": {
+      const def = BASIC_ACTIONS[step.ref] ?? {};
+      return { target, attack: !!def.attack, targeted: !!def.target && !def.attack, mayDamage: false, provoke: step.ref === "stand" };
+    }
+    case "ability":
+      return {
+        target,
+        attack: traits.has("attack"),
+        targeted: !!target,
+        mayDamage: true, // can't tell reliably, so assume it might
+        area: !target,
+        provoke: traits.has("manipulate") || traits.has("move"),
+        save: /saving throw|@Check\[/i.test(item?.system?.description?.value ?? ""),
+      };
+    case "spell":
+      return {
+        target,
+        attack: !!item?.isAttack,
+        targeted: !!target,
+        mayDamage: true,
+        area: !target,
+        spell: true,
+        provoke: traits.has("manipulate"),
+        save: !!item?.system?.defense?.save,
+      };
+    case "move":
+      return { provoke: true };
+    default:
+      return {};
+  }
+}
+
+/** Public chat prompt so players know they can react */
+async function announceReactionCheck(monster, act, hits) {
+  const D = CONST.TOKEN_DISPLAY_MODES ?? {};
+  const visible = [D.HOVER, D.ALWAYS].includes(monster.document.displayName);
+  const who = visible ? monster.name : "An enemy";
+  const verb = act.spell ? "cast a spell" : act.attack || act.targeted ? "act against" : act.provoke ? "move or act" : "act";
+  const against = (act.attack || act.targeted) && act.target ? ` ${act.target.name}` : "";
+  const lines = hits.map((h) => `${esc(h.token.name)}: ${esc(h.names.join(", "))}`).join("<br>");
+  await ChatMessage.create({
+    speaker: { alias: game.user.name, scene: null, actor: null, token: null },
+    content: `<p><b>Reaction check:</b> ${esc(who)} is about to ${esc(verb)}${esc(against)}.</p><p>${lines}</p>`,
+  });
+}
+
+/** GM reference: every PC's reactions, what Vizier thinks triggers them, and corrections */
+async function reactionsPanel() {
+  if (!game.user.isGM) return;
+  const actors = game.actors.filter((a) => a.type === "character" && a.hasPlayerOwner);
+  if (!actors.length) return ui.notifications.warn("Vizier: no player characters found.");
+  let rows = "";
+  for (const a of actors) {
+    const list = reactionsOf(a);
+    const aura = championAura(a);
+    rows += `<fieldset><legend>${esc(a.name)}${aura != null ? ` <small>(champion's aura ${aura} ft)</small>` : ""}</legend>`;
+    if (!list.length) rows += `<p class="ma-hint">No reactions on this sheet.</p>`;
+    for (const r of list) {
+      const boxes = Object.entries(REACTION_CATEGORIES)
+        .map(([c, label]) => `<label class="ma-cat"><input type="checkbox" name="${a.id}|${r.id}|${c}" ${r.cats.includes(c) ? "checked" : ""}> ${esc(label)}</label>`)
+        .join("");
+      const range = r.aura ? `<span class="ma-hint">Range: champion's aura${r.both ? " (ally and enemy both inside)" : ""}</span>`
+        : `<label class="ma-cat">Range (ft) <input type="number" name="${a.id}|${r.id}|range" value="${r.range ?? ""}" placeholder="reach" style="width:5em"></label>`;
+      rows += `<div class="ma-reaction"><b>${esc(r.name)}</b>${r.edited ? ` <span class="ma-badge">edited</span>` : ""}
+        <div class="ma-hint">Trigger: ${esc(r.trigger || "(none found)")}</div>
+        <div class="ma-cats">${boxes}</div>${range}</div>`;
+    }
+    rows += `</fieldset>`;
+  }
+  const { DialogV2 } = foundry.applications.api;
+  const result = await DialogV2.wait({
+    window: { title: "Vizier: Party Reactions", resizable: true },
+    position: { width: 620, height: 640 },
+    classes: ["pf2e-monster-advisor"],
+    content: `<p class="ma-hint">Vizier stops before any action that matches a ticked trigger. Untick everything for a reaction to ignore it. Saved privately in your browser.</p>${rows}`,
+    buttons: [
+      { action: "save", label: "Save", default: true, callback: (ev, btn) => formData(btn.form) },
+      { action: "reset", label: "Reset all to detected" },
+      { action: "cancel", label: "Cancel" },
+    ],
+    rejectClose: false,
+  });
+  if (!result || result === "cancel") return;
+  for (const a of actors) {
+    if (result === "reset") { await Store.setReactionOverrides(a.id, null); continue; }
+    const map = {};
+    for (const r of reactionsOf(a)) {
+      const cats = Object.keys(REACTION_CATEGORIES).filter((c) => result[`${a.id}|${r.id}|${c}`]);
+      const rawRange = result[`${a.id}|${r.id}|range`];
+      const range = r.aura ? r.auto.range : rawRange === "" || rawRange == null ? null : Number(rawRange) || null;
+      const same = cats.length === r.auto.cats.length && cats.every((c) => r.auto.cats.includes(c)) && range === r.auto.range;
+      if (!same) map[r.id] = { cats, range };
+    }
+    await Store.setReactionOverrides(a.id, map);
+  }
+  ui.notifications.info(result === "reset" ? "Vizier: reaction triggers reset to detected." : "Vizier: reaction triggers saved.");
+}
+
 /**
  * Runs a plan's steps in order, rolling what it can and pausing for anything the GM
  * must do by hand (movement, a fresh target, actions it can't automate).
@@ -873,7 +1116,7 @@ class TurnRunner {
    * @param {object} [options.auto]  Unattended mode (Mob Routine): instead of pausing, re-pick a target
    *   with auto.pickTarget(step, { inReach }) or skip the step and note why.
    */
-  constructor(token, plan, { autoDamage = true, auto = null, delayMs = 0 } = {}) {
+  constructor(token, plan, { autoDamage = true, auto = null, delayMs = 0, reactionChecks = false, announceReactions = false } = {}) {
     this.token = token;
     this.plan = plan;
     this.autoDamage = autoDamage;
@@ -883,6 +1126,8 @@ class TurnRunner {
     this.retarget = {}; // planned target id → token the GM picked instead
     this.auto = auto;
     this.delayMs = delayMs;
+    this.reactionChecks = reactionChecks;
+    this.announceReactions = announceReactions;
     this.tally = { crit: 0, hit: 0, miss: 0, critMiss: 0 };
     this.state = "ready"; // ready | running | waiting | done | stopped
   }
@@ -916,6 +1161,19 @@ class TurnRunner {
       Object.assign(step, outcome);
       if (step.status === "done" || step.status === "failed") acted = true;
       onUpdate();
+      if (step.status === "waiting" && step.waitFor === "reaction" && this.auto?.confirmReaction) {
+        const go = await this.auto.confirmReaction(this.token, step);
+        if (go) {
+          step.reactionCleared = true;
+          step.status = "pending";
+          step.retrying = true;
+          continue;
+        }
+        step.status = "skipped";
+        step.result = "Skipped at the reaction check.";
+        this.index++;
+        continue;
+      }
       if (step.status === "waiting" && this.auto) {
         // Unattended: try another target (in reach, if reach was the problem), else skip
         step.tries = (step.tries ?? 0) + 1;
@@ -960,6 +1218,10 @@ class TurnRunner {
       // Use the new target for this step and every later step aimed at the same creature
       if (step.target_id) this.retarget[step.target_id] = picked;
       step.overrideTarget = picked;
+      step.status = "pending";
+      step.retrying = true;
+    } else if (step.waitFor === "reaction") {
+      step.reactionCleared = true; // players had their chance; now do the action
       step.status = "pending";
       step.retrying = true;
     } else if (step.waitFor === "retry") {
@@ -1011,6 +1273,20 @@ class TurnRunner {
     return { wait: this.#wait(`${why} Target a creature and press Continue, or Skip.`, "target") };
   }
 
+  /** Stops before an action a PC could react to; null when nobody can (or checks are off) */
+  async #reactionGate(step, item, target) {
+    if (!this.reactionChecks || step.reactionCleared) return null;
+    const act = describeAct(step, item, target);
+    const hits = reactionWatchers(this.token, act);
+    if (!hits.length) return null;
+    if (this.announceReactions && !step.reactionAnnounced) {
+      step.reactionAnnounced = true;
+      await announceReactionCheck(this.token, act, hits);
+    }
+    const who = hits.map((h) => `${h.token.name}: ${h.names.join(", ")}`).join("; ");
+    return this.#wait(`Reaction check: ${who}. Let players react, then press Continue.`, "reaction");
+  }
+
   /** The step's intended target if it has one and it's still up; never pauses */
   #plannedTarget(step) {
     if (step.overrideTarget && !isDown(step.overrideTarget.actor)) return step.overrideTarget;
@@ -1050,6 +1326,8 @@ class TurnRunner {
         const tooFar = this.#checkReach(target, strike.item);
         if (tooFar) return tooFar;
         aimAt(target);
+        const gate = await this.#reactionGate(step, strike.item, target);
+        if (gate) return gate;
         const mapIndex = Math.min(this.attacks, strike.variants.length - 1);
         const roll = await strike.variants[mapIndex].roll({ target, event: noDialog("check") });
         this.attacks++;
@@ -1072,6 +1350,8 @@ class TurnRunner {
         const item = a.items.get(refs[step.ref]);
         if (!item) return this.#wait(`Couldn't find that ability on ${a.name}. Do it by hand, then Continue.`);
         aimAt(this.#plannedTarget(step));
+        const gate = await this.#reactionGate(step, item, this.#plannedTarget(step));
+        if (gate) return gate;
         const freq = item.system.frequency;
         if (freq && (freq.value ?? freq.max ?? 0) <= 0) return { status: "failed", result: `${item.name} has no uses left.` };
         // PF2e's own "use" path: spends a frequency use and posts the card, with an Apply
@@ -1091,6 +1371,8 @@ class TurnRunner {
           return this.#wait(`Couldn't cast that spell automatically. Cast it by hand, then Continue.`);
         }
         aimAt(this.#plannedTarget(step));
+        const gate = await this.#reactionGate(step, spell, this.#plannedTarget(step));
+        if (gate) return gate;
         // PF2e posts no card when there's no slot or use left, so watch for one
         const before = game.messages.size ?? game.messages.contents?.length ?? 0;
         await entry.cast(spell, { consume: true });
@@ -1106,6 +1388,8 @@ class TurnRunner {
         const slug = step.ref;
         const def = BASIC_ACTIONS[slug] ?? { manual: true };
         if (slug === "stand") {
+          const gate = await this.#reactionGate(step, null, null);
+          if (gate) return gate;
           await a.decreaseCondition("prone", { forceRemove: true });
           return { status: "done", result: "Stood up." };
         }
@@ -1132,6 +1416,8 @@ class TurnRunner {
           }
           aimAt(target);
         }
+        const gate = await this.#reactionGate(step, null, target);
+        if (gate) return gate;
         await action.use({
           actors: [a],
           ...(def.variant ? { variant: def.variant } : {}),
@@ -1143,8 +1429,16 @@ class TurnRunner {
         return { status: "done", result: `Rolled${target ? ` vs ${target.name}` : ""}.` };
       }
 
-      case "move":
-        return this.#wait(`Move the token${step.target ? ` (${step.target})` : ""}, then press Continue.`);
+      case "move": {
+        // Movement is by hand anyway; just warn who can react to it
+        const hits = this.reactionChecks ? reactionWatchers(this.token, describeAct(step, null, null)) : [];
+        if (hits.length && this.announceReactions && !step.reactionAnnounced) {
+          step.reactionAnnounced = true;
+          await announceReactionCheck(this.token, describeAct(step, null, null), hits);
+        }
+        const warn = hits.length ? ` Reaction check: ${hits.map((h) => `${h.token.name}: ${h.names.join(", ")}`).join("; ")}.` : "";
+        return this.#wait(`Move the token${step.target ? ` (${step.target})` : ""}, then press Continue.${warn}`);
+      }
 
       default:
         return this.#wait(`${step.what}: do this by hand, then Continue.`);
@@ -1398,7 +1692,25 @@ async function mobRun(actions = null, { endTurn = false } = {}) {
       const runner = new TurnRunner(t, plan, {
         autoDamage,
         delayMs: actionDelayMs(),
-        auto: { pickTarget: (step, { inReach }) => mobPickTarget(t, mode === "focus" ? "nearest" : mode, { inReach, groupId: id }) },
+        reactionChecks: game.settings.get(MODULE_ID, "reactionChecks"),
+        announceReactions: game.settings.get(MODULE_ID, "announceReactions"),
+        auto: {
+          pickTarget: (step, { inReach }) => mobPickTarget(t, mode === "focus" ? "nearest" : mode, { inReach, groupId: id }),
+          // A mob turn has no window, so reaction checks ask in a small dialog
+          confirmReaction: async (token, step) => {
+            const { DialogV2 } = foundry.applications.api;
+            const choice = await DialogV2.wait({
+              window: { title: `Reaction check: ${token.name}` },
+              content: `<p><b>${esc(step.what)}</b></p><p>${esc(step.result)}</p>`,
+              buttons: [
+                { action: "go", label: "Continue", default: true },
+                { action: "skip", label: "Skip this action" },
+              ],
+              rejectClose: false,
+            });
+            return choice === "go";
+          },
+        },
       });
       await runner.run();
       for (const k of Object.keys(tally)) tally[k] += runner.tally[k];
@@ -1449,6 +1761,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
       skipStep: MonsterAdvisor.#onSkipStep,
       stopRun: MonsterAdvisor.#onStopRun,
       endTurn: MonsterAdvisor.#onEndTurn,
+      reactions: () => reactionsPanel(),
     },
   };
 
@@ -1577,6 +1890,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
           <h2>${esc(t.name)}</h2>
           <p>Level ${esc(a.level)} · HP ${esc(value)}/${esc(max)}${conds.length ? ` · ${esc(conds.join(", "))}` : ""}</p>
         </div>
+        <button type="button" class="ma-icon" data-action="reactions" data-tooltip="Party reactions"><i class="fa-solid fa-shield-halved"></i></button>
         <button type="button" class="ma-icon" data-action="useSelected" data-tooltip="Switch to the selected token"><i class="fa-solid fa-crosshairs"></i></button>
       </header>
       ${changes}
@@ -1793,7 +2107,12 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     if (!plan || !this.token) return;
     let run = this.runs.get(this.turnKey);
     if (!run || run.state === "ready") {
-      run = new TurnRunner(this.token, plan, { autoDamage: game.settings.get(MODULE_ID, "autoDamage"), delayMs: actionDelayMs() });
+      run = new TurnRunner(this.token, plan, {
+        autoDamage: game.settings.get(MODULE_ID, "autoDamage"),
+        delayMs: actionDelayMs(),
+        reactionChecks: game.settings.get(MODULE_ID, "reactionChecks"),
+        announceReactions: game.settings.get(MODULE_ID, "announceReactions"),
+      });
       this.runs.set(this.turnKey, run);
     }
     await run.run(() => this.render());
