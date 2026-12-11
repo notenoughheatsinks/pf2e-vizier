@@ -1,0 +1,15 @@
+{
+  "_id": "t0gSo3U1cE1tJ0St",
+  "_key": "!macros!t0gSo3U1cE1tJ0St",
+  "name": "Vizier: Mob Turn (1 action)",
+  "type": "script",
+  "img": "icons/svg/sword.svg",
+  "scope": "global",
+  "command": "// Runs the routine with 1 action, no dialog.\nif (!game.monsterAdvisor) return ui.notifications.warn(\"Vizier: this macro is for the GM, with the PF2e Vizier module enabled.\");\ngame.monsterAdvisor.mobRun(1);\n",
+  "folder": null,
+  "sort": 400000,
+  "ownership": {
+    "default": 0
+  },
+  "flags": {}
+}

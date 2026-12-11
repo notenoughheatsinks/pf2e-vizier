@@ -1,0 +1,44 @@
+# Runs the mock-Foundry test suites on every push and pull request.
+name: Tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Get the source
+        # This repository uses SHA-256 object IDs, so download an archive instead of a git checkout.
+        run: |
+          mkdir src
+          gh api "repos/$REPO/tarball/$SHA" > src.tar.gz
+          tar -xzf src.tar.gz -C src --strip-components=1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Syntax check
+        working-directory: src
+        run: cp scripts/advisor.js /tmp/advisor.mjs && node --check /tmp/advisor.mjs
+
+      - name: Run tests
+        working-directory: src
+        run: |
+          status=0
+          for f in tests/*.test.mjs; do
+            echo "::group::$f"
+            node "$f" || status=1
+            echo "::endgroup::"
+          done
+          exit $status

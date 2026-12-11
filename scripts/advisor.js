@@ -11,6 +11,32 @@ const MODELS = {
 };
 
 const MORALE = ["press the attack", "fight cautiously", "fall back", "flee", "surrender"];
+const STEP_KINDS = ["strike", "ability", "spell", "basic", "move", "other"];
+
+// Basic actions the executor knows how to run. `attack`: has the attack trait (uses and
+// raises the multiple attack penalty). `target`: needs a target. `manual`: GM does it by hand.
+const BASIC_ACTIONS = {
+  trip: { attack: true, target: true },
+  grapple: { attack: true, target: true },
+  shove: { attack: true, target: true },
+  disarm: { attack: true, target: true },
+  reposition: { attack: true, target: true },
+  demoralize: { target: true },
+  feint: { target: true },
+  "create-a-diversion": { variant: "gesture" }, // the variant any creature can use
+  seek: {},
+  escape: { attack: true },
+  "take-cover": {},
+  "raise-a-shield": {},
+  stand: {},
+  "drop-prone": {},
+  "recall-knowledge": { manual: true },
+  interact: { manual: true },
+  ready: { manual: true },
+  delay: { manual: true },
+  sustain: { manual: true },
+};
+const MOVES = ["stride", "step", "fly", "burrow", "climb", "swim", "crawl", "leap"];
 
 const DEFAULT_GUIDANCE =
   "Play smart but fair. Cunning creatures focus fire, flank and use terrain; mindless or bestial ones are direct. " +
@@ -29,6 +55,13 @@ Rules:
 - Use only what the creature could know. Don't assume hidden statistics that aren't given. "unknown" means the creature can't tell.
 - When "changes since my last turn" are provided, start from the previous plan and adjust only what the changes call for. If nothing important changed, keep the plan and keep the reasoning to one sentence.
 - In the narration, describe the creature the way the players see it, not by a name they may not know. No numbers.
+
+The GM may run your plan automatically, so label every step precisely:
+- kind "strike": ref is the Strike's id (S1, S2, ...). kind "ability": ref is the action's id (A1, ...). kind "spell": ref is the spell's id (P1, ...).
+- kind "basic": ref is one of: ${Object.keys(BASIC_ACTIONS).join(", ")}.
+- kind "move": ref is one of: ${MOVES.join(", ")}. Say where it moves in "target".
+- kind "other": anything else; ref empty.
+- target_id is the id (E1, F1, ...) of the creature the step affects, or empty for none or an area.
 Answer only through the propose_turn tool.`;
 
 const PROPOSE_TURN_TOOL = {
@@ -45,11 +78,14 @@ const PROPOSE_TURN_TOOL = {
           type: "object",
           properties: {
             actions: { type: "integer", minimum: 0, maximum: 3, description: "Action cost; 0 for a free action." },
-            what: { type: "string", description: "e.g. 'Stride', 'Strike: Corrosive Scythe', 'Spore Spray'." },
-            target: { type: "string", description: "Target, area or destination." },
+            kind: { type: "string", enum: STEP_KINDS },
+            ref: { type: "string", description: "Id of the Strike, ability or spell (S1, A1, P1), or the basic action or movement name. Empty for 'other'." },
+            target_id: { type: "string", description: "Id of the creature this step targets (E1, F1, ...), or empty." },
+            what: { type: "string", description: "Human-readable label, e.g. 'Stride', 'Strike: Corrosive Scythe', 'Spore Spray'." },
+            target: { type: "string", description: "Target, area or destination, in words." },
             note: { type: "string", description: "Short reminder: MAP, flanking, save DC, etc." },
           },
-          required: ["actions", "what"],
+          required: ["actions", "kind", "what"],
         },
       },
       reaction: { type: "string", description: "What it holds its reaction for, if anything." },
@@ -96,6 +132,11 @@ Hooks.once("init", () => {
     hint: "When a monster's turn opens and something important changed (or it's the creature's first turn on record), ask right away. Each request uses a little API credit.",
     scope: "world", config: true, restricted: true, type: Boolean, default: false,
   });
+  reg("autoDamage", {
+    name: "Roll damage automatically on hits",
+    hint: "When you run a plan, Strikes that hit or crit roll their damage right away.",
+    scope: "world", config: true, restricted: true, type: Boolean, default: true,
+  });
   reg("recentChat", {
     name: "Include recent public chat",
     hint: "Lets the monster react to what just happened: up to 12 public messages from this scene since the encounter began. Whispers, blind rolls and GM rolls are never sent.",
@@ -111,7 +152,12 @@ Hooks.once("init", () => {
 });
 
 Hooks.once("ready", () => {
-  if (game.user.isGM) game.monsterAdvisor = { open: (token) => MonsterAdvisor.open(token) };
+  if (!game.user.isGM) return;
+  game.monsterAdvisor = {
+    open: (token) => MonsterAdvisor.open(token),
+    mobSetup: (token) => mobSetup(token),
+    mobRun: (actions = null, options = {}) => mobRun(actions, options),
+  };
 });
 
 // Hide the key fields from players and mask the key for the GM
@@ -156,6 +202,7 @@ const Store = {
     const w = (all[game.world.id] ??= {});
     w.orders ??= {};
     w.combats ??= {};
+    w.routines ??= {};
     return w;
   },
   read() {
@@ -191,6 +238,8 @@ const Store = {
     Store.update((w) => { const c = Store.combat(w, combatId); c.notes = text; c.touched = Date.now(); }),
   setPlan: (combatId, tokenId, round, plan) =>
     Store.update((w) => { const c = Store.combat(w, combatId); c.plans[tokenId] = { round, plan }; c.touched = Date.now(); }),
+  routine: (actorId) => (actorId ? Store.read().routines[actorId] ?? null : null),
+  setRoutine: (actorId, cfg) => Store.update((w) => { if (cfg) w.routines[actorId] = cfg; else delete w.routines[actorId]; }),
   setRecord: (combatId, tokenId, record) =>
     Store.update((w) => { const c = Store.combat(w, combatId); c.records[tokenId] = record; c.touched = Date.now(); }),
 };
@@ -343,6 +392,7 @@ function strikesOf(a) {
       const traits = [...new Set((s.traits ?? []).map((t) => t?.name ?? t).filter((t) => t && t !== "attack"))];
       const effects = (s.additionalEffects ?? []).map((e) => e.label ?? e.tag).filter(Boolean);
       return {
+        _ref: s.slug,
         name: s.label,
         attack: signed(s.totalModifier),
         damage: dmg || undefined,
@@ -362,6 +412,7 @@ function abilitiesOf(a) {
     const frequency = freq?.per ? `${freq.value ?? freq.max ?? 1} left (per ${freq.per})` : undefined;
     if (type === "action" || type === "free") {
       out.actions.push({
+        _ref: i.id,
         name: i.name,
         cost: type === "free" ? "free" : i.system.actions?.value ?? 1,
         traits: traits.length ? traits : undefined,
@@ -391,6 +442,7 @@ function spellsOf(a) {
         const area = sp.system.area;
         const uses = sp.system.location?.uses;
         return {
+          _ref: sp.id,
           name: sp.name,
           rank: sp.isCantrip ? "cantrip" : sp.rank,
           cast: sp.system.time?.value,
@@ -572,8 +624,12 @@ function buildRequest(token, combat, { budget, actions, turnNote, orders, fightN
     .slice(0, 10)
     .map((x) => x.t);
 
-  const enemyData = enemies.map((e) => {
-    const entry = describeOther(token, e, full);
+  // Short ids let Claude name exactly what each step uses; refs maps them back
+  const refs = {};
+  const enemyData = enemies.map((e, i) => {
+    const id = `E${i + 1}`;
+    refs[id] = e.id;
+    const entry = { id, ...describeOther(token, e, full) };
     const adjacent = allies.filter((al) => dist(al, e) <= 5).map((al) => al.name);
     if (adjacent.length) entry.my_allies_adjacent = adjacent;
     return entry;
@@ -611,11 +667,16 @@ function buildRequest(token, combat, { budget, actions, turnNote, orders, fightN
     },
     enemies: enemyData,
     // Allies get the same level of detail as enemies: what the creature can see
-    allies: allies.map((t) => describeOther(token, t, false)),
+    allies: allies.map((t, i) => {
+      refs[`F${i + 1}`] = t.id;
+      return { id: `F${i + 1}`, ...describeOther(token, t, false) };
+    }),
     round: combat?.round,
     acts_next: nextUp,
     recent_events: game.settings.get(MODULE_ID, "recentChat") ? recentChat(combat) : undefined,
   };
+
+  assignIds(data.me, refs);
 
   const budgetLine = `ACTIONS AVAILABLE THIS TURN: ${actions}${budget.quickened ? " (plus 1 quickened action, limited to what its source allows)" : ""}`;
   const sections = [
@@ -628,21 +689,57 @@ function buildRequest(token, combat, { budget, actions, turnNote, orders, fightN
     budgetLine,
     `SITUATION (JSON):\n${JSON.stringify(data)}`,
   ];
-  return sections.filter(Boolean).join("\n\n");
+  return { content: sections.filter(Boolean).join("\n\n"), refs };
+}
+
+// Swap each internal _ref for a short id (S1, A1, P1) and remember the mapping
+function assignIds(me, refs) {
+  const tag = (list, prefix) =>
+    (list ?? []).forEach((entry, i) => {
+      const id = `${prefix}${i + 1}`;
+      refs[id] = entry._ref;
+      delete entry._ref;
+      Object.assign(entry, { id, ...entry });
+    });
+  tag(me.strikes, "S");
+  tag(me.actions, "A");
+  let n = 0;
+  for (const entry of me.spellcasting ?? []) {
+    for (const sp of entry.spells ?? []) {
+      const id = `P${++n}`;
+      refs[id] = sp._ref;
+      delete sp._ref;
+      Object.assign(sp, { id, ...sp });
+    }
+  }
 }
 
 // Never trust the reply's shape: coerce every field before it's rendered or saved
-function validatePlan(raw) {
+function validatePlan(raw, refs = {}) {
   if (!raw || typeof raw !== "object") throw new Error("Claude's reply wasn't a plan.");
   const str = (v, max) => (typeof v === "string" ? v : v == null ? "" : String(v)).trim().slice(0, max);
   const steps = (Array.isArray(raw.steps) ? raw.steps : [])
     .slice(0, 6)
-    .map((s) => ({
-      actions: Math.max(0, Math.min(3, Math.trunc(Number(s?.actions)) || 0)),
-      what: str(s?.what, 120),
-      target: str(s?.target, 160),
-      note: str(s?.note, 200),
-    }))
+    .map((s) => {
+      let kind = STEP_KINDS.includes(s?.kind) ? s.kind : "other";
+      let ref = str(s?.ref, 40);
+      // Anything that doesn't point at something real becomes a step the GM runs by hand
+      const prefix = { strike: "S", ability: "A", spell: "P" }[kind];
+      if (prefix && !(ref.startsWith(prefix) && ref in refs)) kind = "other";
+      if (kind === "basic" && !(ref in BASIC_ACTIONS)) kind = "other";
+      if (kind === "move" && !MOVES.includes(ref)) ref = "stride";
+      if (kind === "other") ref = "";
+      const targetId = str(s?.target_id, 10);
+      return {
+        actions: Math.max(0, Math.min(3, Math.trunc(Number(s?.actions)) || 0)),
+        kind,
+        ref,
+        target_id: /^[EF]\d+$/.test(targetId) && targetId in refs ? targetId : "",
+        what: str(s?.what, 120),
+        target: str(s?.target, 160),
+        note: str(s?.note, 200),
+      };
+    })
     .filter((s) => s.what);
   if (!steps.length) throw new Error("Claude's plan had no steps.");
   return {
@@ -653,12 +750,16 @@ function validatePlan(raw) {
     alternative: str(raw.alternative, 300),
     morale: MORALE.includes(raw.morale) ? raw.morale : "press the attack",
     narration: str(raw.narration, 500),
+    // Only the refs this plan actually uses, so it can be run (or reused) later
+    refs: Object.fromEntries(
+      Object.entries(refs).filter(([id]) => steps.some((st) => st.ref === id || st.target_id === id))
+    ),
   };
 }
 
 const planCost = (plan) => (plan?.steps ?? []).reduce((n, s) => n + (Number(s.actions) || 0), 0);
 
-async function askClaude(content) {
+async function askClaude(content, refs) {
   const key = game.settings.get(MODULE_ID, "apiKey");
   const res = await fetch(API_URL, {
     method: "POST",
@@ -685,7 +786,548 @@ async function askClaude(content) {
   const data = await res.json();
   const input = data.content?.find((c) => c.type === "tool_use")?.input;
   if (!input) throw new Error(`No plan came back (stop reason: ${data.stop_reason ?? "unknown"}).`);
-  return validatePlan(input);
+  return validatePlan(input, refs);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Running a plan                                                     */
+/* ------------------------------------------------------------------ */
+
+// PF2e ignores a `skipDialog` option on Strike and action rolls; it reads Shift from the
+// click event instead. A synthetic click with Shift set opposite to the GM's dialog
+// setting makes the roll skip its dialog.
+const noDialog = (kind) =>
+  new MouseEvent("click", {
+    shiftKey: !!game.user.settings?.[kind === "damage" ? "showDamageDialogs" : "showCheckDialogs"],
+  });
+
+const DEGREE_LABELS = ["Critical miss", "Miss", "Hit", "Critical hit"];
+
+/**
+ * Runs a plan's steps in order, rolling what it can and pausing for anything the GM
+ * must do by hand (movement, a fresh target, actions it can't automate).
+ * Step status: pending → done | waiting | skipped | failed.
+ */
+class TurnRunner {
+  /**
+   * @param {object} [options.auto]  Unattended mode (Mob Routine): instead of pausing, re-pick a target
+   *   with auto.pickTarget(step, { inReach }) or skip the step and note why.
+   */
+  constructor(token, plan, { autoDamage = true, auto = null } = {}) {
+    this.token = token;
+    this.plan = plan;
+    this.autoDamage = autoDamage;
+    this.steps = plan.steps.map((s) => ({ ...s, status: "pending", result: "" }));
+    this.index = 0;
+    this.attacks = 0; // attack-trait actions so far this turn (drives the multiple attack penalty)
+    this.retarget = {}; // planned target id → token the GM picked instead
+    this.auto = auto;
+    this.tally = { crit: 0, hit: 0, miss: 0, critMiss: 0 };
+    this.state = "ready"; // ready | running | waiting | done | stopped
+  }
+
+  get actor() {
+    return this.token.actor;
+  }
+
+  get current() {
+    return this.steps[this.index] ?? null;
+  }
+
+  async run(onUpdate = () => {}) {
+    if (this.state === "running" || this.state === "done" || this.state === "stopped") return;
+    this.state = "running";
+    onUpdate();
+    while (this.index < this.steps.length) {
+      const step = this.steps[this.index];
+      let outcome;
+      try {
+        outcome = await this.#execute(step);
+      } catch (err) {
+        console.error(`${MODULE_ID} |`, err);
+        outcome = { status: "failed", result: err.message ?? String(err) };
+      }
+      Object.assign(step, outcome);
+      onUpdate();
+      if (step.status === "waiting" && this.auto) {
+        // Unattended: try another target (in reach, if reach was the problem), else skip
+        step.tries = (step.tries ?? 0) + 1;
+        const canRetarget = (step.waitFor === "target" || step.waitFor === "retry") && step.tries <= 2;
+        const next = canRetarget ? this.auto.pickTarget?.(step, { inReach: step.waitFor === "retry" }) : null;
+        if (next) {
+          if (step.target_id) this.retarget[step.target_id] = next;
+          step.overrideTarget = next;
+          step.status = "pending";
+          continue;
+        }
+        step.status = "skipped";
+        step.result = `Skipped: ${step.result}`;
+        this.index++;
+        continue;
+      }
+      if (step.status === "waiting") {
+        this.state = "waiting";
+        onUpdate();
+        return;
+      }
+      this.index++;
+    }
+    this.state = "done";
+    onUpdate();
+  }
+
+  /** GM finished the paused step by hand, or picked a new target */
+  async continue(onUpdate) {
+    const step = this.current;
+    if (this.state !== "waiting" || !step) return;
+    if (step.waitFor === "target") {
+      const picked = game.user.targets.first();
+      if (!picked) {
+        ui.notifications.warn("Monster Advisor: target a creature first, or press Skip.");
+        return;
+      }
+      // Use the new target for this step and every later step aimed at the same creature
+      if (step.target_id) this.retarget[step.target_id] = picked;
+      step.overrideTarget = picked;
+      step.status = "pending";
+    } else if (step.waitFor === "retry") {
+      step.status = "pending"; // e.g. the GM moved it into reach; try the same step again
+    } else {
+      step.status = "done";
+      step.result ||= "Done by hand.";
+      this.index++;
+    }
+    this.state = "ready";
+    return this.run(onUpdate);
+  }
+
+  async skip(onUpdate) {
+    const step = this.current;
+    if (!step || this.state === "running") return;
+    step.status = "skipped";
+    step.result = "Skipped.";
+    this.index++;
+    this.state = "ready";
+    return this.run(onUpdate);
+  }
+
+  stop(onUpdate) {
+    if (this.state === "running") return;
+    for (const s of this.steps.slice(this.index)) if (s.status === "pending" || s.status === "waiting") s.status = "skipped";
+    this.state = "stopped";
+    onUpdate();
+  }
+
+  // --- helpers -------------------------------------------------------
+
+  #wait(result, waitFor = "manual") {
+    return { status: "waiting", waitFor, result };
+  }
+
+  /** The step's target token, or a waiting outcome explaining what's needed */
+  #resolveTarget(step) {
+    if (step.overrideTarget && !isDown(step.overrideTarget.actor)) return { token: step.overrideTarget };
+    const swapped = this.retarget[step.target_id];
+    if (swapped?.actor && !isDown(swapped.actor)) return { token: swapped };
+    const tokenId = this.plan.refs?.[step.target_id];
+    const planned = tokenId ? canvas.tokens.get(tokenId) : null;
+    if (planned?.actor && !isDown(planned.actor)) return { token: planned };
+    const fallback = game.user.targets.first();
+    if (fallback?.actor && !isDown(fallback.actor) && !planned) return { token: fallback };
+    const why = planned ? `${planned.name} is down or gone.` : "No target was chosen.";
+    return { wait: this.#wait(`${why} Target a creature and press Continue, or Skip.`, "target") };
+  }
+
+  /** Pauses if a melee step's target is beyond the creature's reach */
+  #checkReach(target, weapon = null) {
+    const a = this.actor;
+    if (weapon?.isRanged) return null;
+    const reach = a.getReach?.({ action: "attack", weapon }) ?? 5;
+    let distance;
+    try {
+      distance = this.token.distanceTo(target, { reach });
+    } catch (e) {
+      return null; // can't measure; let PF2e decide
+    }
+    if (!Number.isFinite(distance) || distance <= reach) return null;
+    return this.#wait(`${target.name} is ${distance} ft away; reach is ${reach} ft. Move closer and press Continue, or Skip.`, "retry");
+  }
+
+  async #execute(step) {
+    const a = this.actor;
+    const refs = this.plan.refs ?? {};
+    switch (step.kind) {
+      case "strike": {
+        const slug = refs[step.ref];
+        const strike = (a.system.actions ?? []).find((s) => s?.type === "strike" && s.slug === slug);
+        if (!strike?.variants?.length) return this.#wait(`Couldn't find that Strike on ${a.name}. Do it by hand, then Continue.`);
+        const { token: target, wait } = this.#resolveTarget(step);
+        if (wait) return wait;
+        const tooFar = this.#checkReach(target, strike.item);
+        if (tooFar) return tooFar;
+        const mapIndex = Math.min(this.attacks, strike.variants.length - 1);
+        const roll = await strike.variants[mapIndex].roll({ target, event: noDialog("check") });
+        this.attacks++;
+        if (!roll) return { status: "failed", result: "The roll didn't happen (cancelled, or the target is out of range)." };
+        const dos = roll.degreeOfSuccess;
+        const tallyKey = ["critMiss", "miss", "hit", "crit"][dos];
+        if (tallyKey) this.tally[tallyKey]++;
+        let result = `${DEGREE_LABELS[dos] ?? "Rolled"} vs ${target.name}`;
+        if (this.autoDamage && dos >= 2) {
+          const params = { target, event: noDialog("damage"), mapIncreases: Math.min(mapIndex, 2) };
+          await (dos === 3 ? strike.critical?.(params) : strike.damage?.(params));
+          result += ", damage rolled";
+        }
+        return { status: "done", result: `${result}.` };
+      }
+
+      case "ability": {
+        const item = a.items.get(refs[step.ref]);
+        if (!item) return this.#wait(`Couldn't find that ability on ${a.name}. Do it by hand, then Continue.`);
+        const freq = item.system.frequency;
+        if (freq && (freq.value ?? freq.max ?? 0) <= 0) return { status: "failed", result: `${item.name} has no uses left.` };
+        // PF2e's own "use" path: spends a frequency use and posts the card, with an Apply
+        // button when the ability has a self-effect
+        const use = game.pf2e?.rollItemMacro;
+        if (typeof use === "function") await use(item.uuid);
+        else await item.toMessage(null, { create: true });
+        if (item.system.traits?.value?.includes("attack")) this.attacks++;
+        const extra = item.system.selfEffect ? " Apply its effect from the card." : "";
+        return { status: "done", result: `Card posted; resolve its saves or rolls from chat.${extra}` };
+      }
+
+      case "spell": {
+        const spell = a.items.get(refs[step.ref]);
+        const entry = spell?.spellcasting;
+        if (!spell || typeof entry?.cast !== "function") {
+          return this.#wait(`Couldn't cast that spell automatically. Cast it by hand, then Continue.`);
+        }
+        // PF2e posts no card when there's no slot or use left, so watch for one
+        const before = game.messages.size ?? game.messages.contents?.length ?? 0;
+        await entry.cast(spell, { consume: true });
+        const after = game.messages.size ?? game.messages.contents?.length ?? 0;
+        if (after <= before) {
+          return { status: "failed", result: `${spell.name} wasn't cast: no slot or use left.` };
+        }
+        if (spell.isAttack || spell.traits?.has?.("attack")) this.attacks++;
+        return { status: "done", result: "Cast; the card is in chat for attacks, saves and damage." };
+      }
+
+      case "basic": {
+        const slug = step.ref;
+        const def = BASIC_ACTIONS[slug] ?? { manual: true };
+        if (slug === "stand") {
+          await a.decreaseCondition("prone", { forceRemove: true });
+          return { status: "done", result: "Stood up." };
+        }
+        if (slug === "drop-prone") {
+          await a.increaseCondition("prone");
+          return { status: "done", result: "Dropped prone." };
+        }
+        if (slug === "raise-a-shield") {
+          const fn = game.pf2e?.actions?.raiseAShield;
+          if (typeof fn !== "function") return this.#wait("Raise its shield by hand, then Continue.");
+          await fn({ actors: [a] });
+          return { status: "done", result: "Shield raised." };
+        }
+        const action = def.manual ? null : game.pf2e?.actions?.get?.(slug);
+        if (!action) return this.#wait(`${step.what}: do this by hand, then Continue.`);
+        let target;
+        if (def.target) {
+          const resolved = this.#resolveTarget(step);
+          if (resolved.wait) return resolved.wait;
+          target = resolved.token;
+          if (def.attack) {
+            const tooFar = this.#checkReach(target);
+            if (tooFar) return tooFar;
+          }
+        }
+        await action.use({
+          actors: [a],
+          ...(def.variant ? { variant: def.variant } : {}),
+          ...(target ? { target } : {}),
+          event: noDialog("check"),
+          ...(def.attack ? { multipleAttackPenalty: this.attacks } : {}),
+        });
+        if (def.attack) this.attacks++;
+        return { status: "done", result: `Rolled${target ? ` vs ${target.name}` : ""}.` };
+      }
+
+      case "move":
+        return this.#wait(`Move the token${step.target ? ` (${step.target})` : ""}, then press Continue.`);
+
+      default:
+        return this.#wait(`${step.what}: do this by hand, then Continue.`);
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Mob Routine: the same turn, every turn, for minions                */
+/* ------------------------------------------------------------------ */
+
+const MOB_TARGETING = [
+  ["nearest", "Nearest enemy"],
+  ["spread", "Spread across enemies"],
+  ["random", "Random enemy"],
+  ["focus", "All on one enemy"],
+];
+// Basic actions offered in routines: everything the runner can do without the GM
+const MOB_BASICS = Object.keys(BASIC_ACTIONS).filter((slug) => !BASIC_ACTIONS[slug].manual);
+const titleCase = (slug) => slug.split("-").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+
+// Per-encounter memory so "spread" keeps rotating and "focus" sticks across separate turns
+const mobMemory = new Map();
+const mobMem = () => {
+  const key = game.combat?.id ?? "none";
+  if (!mobMemory.has(key)) mobMemory.set(key, { spread: 0, focus: {} });
+  return mobMemory.get(key);
+};
+
+/** Everything a routine step can be, for this creature */
+function routineChoices(a) {
+  const out = [];
+  for (const s of a.system.actions ?? []) {
+    if (s?.type !== "strike" || !s.variants?.length) continue;
+    out.push({ key: `strike:${s.slug}`, name: `Strike: ${s.label}`, cost: 1 });
+  }
+  for (const i of a.itemTypes?.action ?? []) {
+    const type = i.system.actionType?.value;
+    if (type !== "action" && type !== "free") continue;
+    out.push({ key: `ability:${i.id}`, name: i.name, cost: type === "free" ? 0 : i.system.actions?.value ?? 1 });
+  }
+  for (const sp of a.itemTypes?.spell ?? []) {
+    out.push({ key: `spell:${sp.id}`, name: `Spell: ${sp.name}`, cost: parseInt(sp.system.time?.value) || 2 });
+  }
+  for (const slug of MOB_BASICS) out.push({ key: `basic:${slug}`, name: titleCase(slug), cost: 1 });
+  return out;
+}
+
+/** A saved routine step, checked against the creature as it is now (null if it no longer exists) */
+function resolveRoutineStep(a, key) {
+  const [kind, ref] = String(key).split(/:(.*)/s);
+  const choice = routineChoices(a).find((c) => c.key === key);
+  if (!choice) return null;
+  const needsTarget = kind === "strike" || (kind === "basic" && !!BASIC_ACTIONS[ref]?.target);
+  return { key, kind, ref, cost: choice.cost, label: choice.name, needsTarget };
+}
+
+/** Turn a saved routine into a plan the TurnRunner can execute */
+function buildRoutinePlan(token, cfg, actions, target) {
+  const a = token.actor;
+  const refs = target ? { T: target.id } : {};
+  const resolved = (cfg.steps ?? []).map((st) => resolveRoutineStep(a, st.key)).filter(Boolean);
+  const steps = [];
+  const usedFree = new Set();
+  let budget = actions;
+  let i = 0;
+  let n = 0;
+  let guard = 0;
+  while (budget > 0 && resolved.length && guard++ < 12) {
+    if (i >= resolved.length) {
+      if (!cfg.repeat) break;
+      i = 0;
+    }
+    const r = resolved[i++];
+    if (r.cost > budget) continue;
+    if (r.cost === 0) {
+      if (usedFree.has(r.key)) continue;
+      usedFree.add(r.key);
+    }
+    let ref = r.ref;
+    if (["strike", "ability", "spell"].includes(r.kind)) {
+      ref = `R${++n}`;
+      refs[ref] = r.ref;
+    }
+    const aimed = r.needsTarget && target;
+    steps.push({ kind: r.kind, ref, target_id: aimed ? "T" : "", what: r.label, target: aimed ? target.name : "", actions: r.cost, note: "" });
+    budget -= r.cost;
+  }
+  return { intent: `Routine: ${steps.map((s) => s.what).join(" → ")}`, steps, refs, morale: "press the attack", narration: "" };
+}
+
+/** Pick an enemy for a mob creature, by targeting mode */
+function mobPickTarget(token, mode, { inReach = false, groupId = null } = {}) {
+  const reach = token.actor?.getReach?.({ action: "attack" }) ?? 5;
+  let enemies = relevantOthers(token, game.combat).filter(
+    (t) => isPartySide(t) && !isDown(t.actor) && !cannotTell(t.actor)
+  );
+  if (inReach) enemies = enemies.filter((t) => dist(token, t) <= reach);
+  if (!enemies.length) return null;
+  const mem = mobMem();
+  if (mode === "random") return enemies[Math.floor(Math.random() * enemies.length)];
+  if (mode === "spread") return enemies[mem.spread++ % enemies.length];
+  if (mode === "focus" && !inReach) {
+    const kept = canvas.tokens.get(mem.focus[groupId]);
+    const pick = [...game.user.targets].find((t) => enemies.includes(t))
+      ?? (kept && enemies.includes(kept) ? kept : null)
+      ?? enemies.reduce((best, e) => (dist(token, e) < dist(token, best) ? e : best));
+    mem.focus[groupId] = pick.id;
+    return pick;
+  }
+  return enemies.reduce((best, e) => (dist(token, e) < dist(token, best) ? e : best));
+}
+
+const hasRoutine = (t) => !!(t?.actor && !isDown(t.actor) && Store.routine(baseActor(t)?.id)?.steps?.length);
+
+const selectHTML = (name, options, current) =>
+  `<select name="${name}">${options
+    .map(([v, l]) => `<option value="${esc(v)}" ${String(current) === String(v) ? "selected" : ""}>${esc(l)}</option>`)
+    .join("")}</select>`;
+const formData = (form) => {
+  const FDE = foundry.applications?.ux?.FormDataExtended ?? globalThis.FormDataExtended;
+  return new FDE(form).object;
+};
+
+/** Set up (or clear) the routine for the selected creature's type */
+async function mobSetup(token) {
+  if (!game.user.isGM) return;
+  token ??= canvas.tokens.controlled[0];
+  if (!token?.actor) {
+    ui.notifications.warn("Mob Routine: select one token of the creature you want to set up.");
+    return;
+  }
+  const base = baseActor(token);
+  const saved = Store.routine(base.id) ?? {};
+  const choices = routineChoices(token.actor);
+  const stepOptions = [["", "— nothing —"], ...choices.map((c) => [c.key, `${c.name} [${c.cost}]`])];
+  let rows = "";
+  for (let n = 0; n < 4; n++) {
+    rows += `<div class="form-group"><label>Step ${n + 1}</label>${selectHTML(`step${n}`, stepOptions, saved.steps?.[n]?.key ?? "")}</div>`;
+  }
+  const content = `
+    <p>Steps run in order until the turn's actions are spent. Action costs are in [brackets]. The attack penalty applies automatically.</p>
+    ${rows}<hr>
+    <div class="form-group"><label>Default actions per turn</label>${selectHTML("actions", [[1, "1"], [2, "2"], [3, "3"]], saved.actions ?? 3)}</div>
+    <div class="form-group"><label>Targeting</label>${selectHTML("targeting", MOB_TARGETING, saved.targeting ?? "nearest")}</div>
+    <div class="form-group"><label>Repeat the routine to fill leftover actions</label>
+      <input type="checkbox" name="repeat" ${(saved.repeat ?? true) ? "checked" : ""}></div>`;
+  const { DialogV2 } = foundry.applications.api;
+  const result = await DialogV2.wait({
+    window: { title: `Mob Routine: ${base.name}` },
+    position: { width: 480 },
+    content,
+    buttons: [
+      { action: "save", label: "Save", default: true, callback: (ev, btn) => formData(btn.form) },
+      { action: "clear", label: "Clear routine" },
+      { action: "cancel", label: "Cancel" },
+    ],
+    rejectClose: false,
+  });
+  if (!result || result === "cancel") return;
+  if (result === "clear") {
+    await Store.setRoutine(base.id, null);
+    ui.notifications.info(`Mob Routine cleared for ${base.name}.`);
+    return;
+  }
+  const steps = [];
+  for (let n = 0; n < 4; n++) {
+    const key = result[`step${n}`];
+    const c = choices.find((x) => x.key === key);
+    if (c) steps.push({ key, name: c.name });
+  }
+  await Store.setRoutine(base.id, {
+    steps,
+    actions: Number(result.actions) || 3,
+    targeting: MOB_TARGETING.some(([v]) => v === result.targeting) ? result.targeting : "nearest",
+    repeat: !!result.repeat,
+  });
+  ui.notifications.info(`Mob Routine saved for ${base.name}: ${steps.map((s) => s.name).join(" → ") || "(empty)"}`);
+}
+
+/**
+ * Run routines unattended: the creature whose turn it is, or else the selected tokens.
+ * @param {number|null} actions  1–3 to skip the dialog; null to ask
+ * @param {object} [options.endTurn]  advance the combat tracker afterwards
+ */
+async function mobRun(actions = null, { endTurn = false } = {}) {
+  if (!game.user.isGM) return;
+  const current = game.combat?.combatant?.token?.object;
+  const mob = hasRoutine(current) ? [current] : canvas.tokens.controlled.filter(hasRoutine);
+  if (!mob.length) {
+    ui.notifications.warn("Mob Routine: it isn't the turn of a creature with a routine, and none are selected. Set one up with Mob Routine Setup.");
+    return;
+  }
+
+  const groups = new Map();
+  for (const t of mob) {
+    const b = baseActor(t);
+    if (!groups.has(b.id)) groups.set(b.id, { base: b, cfg: Store.routine(b.id), tokens: [] });
+    groups.get(b.id).tokens.push(t);
+  }
+
+  // How many actions each group spends this turn
+  const settings = {};
+  if (actions != null) {
+    for (const [id, g] of groups) settings[id] = { actions: Math.max(0, Math.min(3, Number(actions) || 0)), mode: g.cfg.targeting };
+  } else {
+    let rows = "";
+    for (const [id, g] of groups) {
+      const budget = actionBudget(g.tokens[0].actor);
+      const label = g.tokens.length === 1 ? g.tokens[0].name : `${g.base.name} ×${g.tokens.length}`;
+      rows += `<fieldset><legend>${esc(label)}</legend>
+        <div class="form-group"><label>Actions this turn</label>${selectHTML(`a_${id}`, [[0, "0 (skip)"], [1, "1"], [2, "2"], [3, "3"]], Math.min(g.cfg.actions ?? 3, budget.actions))}</div>
+        <div class="form-group"><label>Targeting</label>${selectHTML(`t_${id}`, MOB_TARGETING, g.cfg.targeting ?? "nearest")}</div>
+        ${budget.note ? `<p class="ma-hint">${esc(budget.note)}</p>` : ""}
+        <p class="ma-hint">${esc(g.cfg.steps.map((s) => s.name).join(" → "))}${g.cfg.repeat ? " (repeats)" : ""}</p>
+      </fieldset>`;
+    }
+    const { DialogV2 } = foundry.applications.api;
+    const form = await DialogV2.wait({
+      window: { title: "Mob Routine: run turn" },
+      position: { width: 440 },
+      content: rows,
+      buttons: [
+        { action: "run", label: "Run", default: true, callback: (ev, btn) => formData(btn.form) },
+        { action: "cancel", label: "Cancel" },
+      ],
+      rejectClose: false,
+    });
+    if (!form || form === "cancel") return;
+    for (const [id] of groups) settings[id] = { actions: Number(form[`a_${id}`]) || 0, mode: form[`t_${id}`] || "nearest" };
+  }
+
+  const summary = [];
+  const autoDamage = game.settings.get(MODULE_ID, "autoDamage");
+  for (const [id, g] of groups) {
+    const { actions: n, mode } = settings[id];
+    if (!n) continue;
+    const tally = { crit: 0, hit: 0, miss: 0, critMiss: 0 };
+    const skipped = [];
+    for (const t of g.tokens) {
+      if (isDown(t.actor)) continue;
+      const target = mobPickTarget(t, mode, { groupId: id });
+      const plan = buildRoutinePlan(t, g.cfg, n, target);
+      if (!plan.steps.length) {
+        skipped.push(`${t.name}: nothing in its routine fits ${n} action(s).`);
+        continue;
+      }
+      const runner = new TurnRunner(t, plan, {
+        autoDamage,
+        auto: { pickTarget: (step, { inReach }) => mobPickTarget(t, mode === "focus" ? "nearest" : mode, { inReach, groupId: id }) },
+      });
+      await runner.run();
+      for (const k of Object.keys(tally)) tally[k] += runner.tally[k];
+      for (const st of runner.steps) if (st.status === "skipped" || st.status === "failed") skipped.push(`${t.name}, ${st.what}: ${st.result}`);
+    }
+    const parts = [];
+    if (tally.crit) parts.push(`${tally.crit} crit`);
+    if (tally.hit) parts.push(`${tally.hit} hit`);
+    if (tally.miss) parts.push(`${tally.miss} miss`);
+    if (tally.critMiss) parts.push(`${tally.critMiss} crit miss`);
+    summary.push({ name: `${g.base.name}${g.tokens.length > 1 ? ` ×${g.tokens.length}` : ""}`, n, parts, skipped });
+  }
+
+  // Recap for you when several acted or anything was skipped
+  if (summary.length && (mob.length > 1 || summary.some((s) => s.skipped.length))) {
+    const html = summary
+      .map((s) => `<p><b>${esc(s.name)}</b> (${s.n} actions): ${esc(s.parts.join(", ") || "no attack rolls")}</p>`
+        + (s.skipped.length ? `<ul>${s.skipped.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""))
+      .join("");
+    await ChatMessage.create({ speaker: { alias: "Mob Routine" }, content: `<h3>Mob turn</h3>${html}`, whisper: [game.user.id] });
+  }
+
+  if (endTurn && current && mob.includes(current)) await game.combat.nextTurn();
 }
 
 /* ------------------------------------------------------------------ */
@@ -708,6 +1350,11 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
       useSelected: MonsterAdvisor.#onUseSelected,
       whisper: MonsterAdvisor.#onWhisper,
       narrate: MonsterAdvisor.#onNarrate,
+      runPlan: MonsterAdvisor.#onRunPlan,
+      continueRun: MonsterAdvisor.#onContinueRun,
+      skipStep: MonsterAdvisor.#onSkipStep,
+      stopRun: MonsterAdvisor.#onStopRun,
+      endTurn: MonsterAdvisor.#onEndTurn,
     },
   };
 
@@ -715,6 +1362,8 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
   pending = new Set();
   /** Finished plans and errors by turn key, so switching away and back keeps them */
   results = new Map();
+  /** Plan runners by turn key; each runner keeps its own creature, whatever the window shows */
+  runs = new Map();
 
   static async open(token, { fromTurn = false } = {}) {
     if (!game.user.isGM) return;
@@ -758,6 +1407,9 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     // Drop finished results from earlier rounds
     for (const key of this.results.keys()) {
       if (!this.pending.has(key) && key.split("|")[1] !== String(combat?.round ?? 0)) this.results.delete(key);
+    }
+    for (const [key, run] of this.runs) {
+      if (run.state !== "running" && key.split("|")[1] !== String(combat?.round ?? 0)) this.runs.delete(key);
     }
     // ApplicationV2 only sets the window title on first render
     if (this.window?.title) this.window.title.textContent = this.title;
@@ -877,8 +1529,24 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
   #planHTML(p, { forChat = false } = {}) {
     // Every model-provided value is escaped; action counts were already coerced to 0–3
     const glyph = (n) => `<span class="action-glyph">${n === 0 ? "F" : esc(n)}</span>`;
-    const steps = p.steps
-      .map((s) => `<li>${glyph(s.actions)} <b>${esc(s.what)}</b>${s.target ? ` → ${esc(s.target)}` : ""}${s.note ? `<div class="ma-note">${esc(s.note)}</div>` : ""}</li>`)
+    const run = forChat ? null : this.runs.get(this.turnKey);
+    const icons = {
+      pending: "fa-regular fa-circle",
+      done: "fa-solid fa-check",
+      waiting: "fa-solid fa-hand",
+      skipped: "fa-solid fa-forward",
+      failed: "fa-solid fa-xmark",
+    };
+    const stepSource = run ? run.steps : p.steps;
+    const steps = stepSource
+      .map((s, i) => {
+        const active = run && i === run.index && run.state !== "done" && run.state !== "stopped";
+        const status = run ? `<i class="ma-status ma-${esc(s.status)} ${icons[s.status] ?? ""}"></i> ` : "";
+        const manual = !run && !["strike", "ability", "spell", "basic"].includes(s.kind) ? ` <span class="ma-badge">by hand</span>` : "";
+        return `<li class="${active ? "ma-active" : ""}">${status}${glyph(s.actions)} <b>${esc(s.what)}</b>${s.target ? ` → ${esc(s.target)}` : ""}${manual}`
+          + `${s.note ? `<div class="ma-note">${esc(s.note)}</div>` : ""}`
+          + `${run && s.result ? `<div class="ma-step-result">${esc(s.result)}</div>` : ""}</li>`;
+      })
       .join("");
     const cost = planCost(p);
     const allowed = this.actionCount + (this.budget?.quickened ? 1 : 0);
@@ -886,7 +1554,25 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
       ? `<p class="ma-error">This plan uses ${cost} actions; it only has ${allowed}.</p>`
       : "";
     const reused = p.reused ? ` <span class="ma-badge">Same as last turn</span>` : "";
-    const buttons = forChat ? "" : `<div class="ma-buttons">
+
+    let runButtons = "";
+    if (!forChat) {
+      const isCurrent = game.combat?.combatant?.tokenId === this.token?.id;
+      if (!run || run.state === "ready") {
+        runButtons = `<button type="button" class="ma-run" data-action="runPlan"><i class="fa-solid fa-play"></i> ${cost > allowed ? "Run anyway" : "Approve & run"}</button>`;
+      } else if (run.state === "running") {
+        runButtons = `<button type="button" disabled><i class="fa-solid fa-spinner fa-spin"></i> Running…</button>`;
+      } else if (run.state === "waiting") {
+        runButtons = `<button type="button" class="ma-run" data-action="continueRun"><i class="fa-solid fa-play"></i> Continue</button>
+          <button type="button" data-action="skipStep"><i class="fa-solid fa-forward"></i> Skip</button>
+          <button type="button" data-action="stopRun"><i class="fa-solid fa-stop"></i> Stop</button>`;
+      } else {
+        runButtons = `<span class="ma-hint">${run.state === "done" ? "Turn complete." : "Stopped."}</span>`
+          + (isCurrent ? `<button type="button" class="ma-run" data-action="endTurn"><i class="fa-solid fa-forward-step"></i> End turn</button>` : "");
+      }
+    }
+    const buttons = forChat ? "" : `<div class="ma-buttons">${runButtons}</div>
+      <div class="ma-buttons">
         <button type="button" data-action="whisper"><i class="fa-solid fa-user-secret"></i> Whisper to me</button>
         <button type="button" data-action="narrate"><i class="fa-solid fa-feather"></i> Post narration</button>
       </div>`;
@@ -918,6 +1604,11 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
 
   async advise() {
     if (!this.token || this.pending.has(this.turnKey)) return;
+    const activeRun = this.runs.get(this.turnKey);
+    if (activeRun && ["running", "waiting"].includes(activeRun.state)) {
+      ui.notifications.warn("Monster Advisor: finish or stop the current run before asking again.");
+      return;
+    }
     if (!game.settings.get(MODULE_ID, "apiKey")) {
       this.results.set(this.turnKey, { error: "Add your Claude API key in Configure Settings → PF2e Monster Advisor." });
       return this.render();
@@ -948,7 +1639,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
         exactEnemyHp: game.settings.get(MODULE_ID, "knowledge") === "full",
       });
       if (this.turnKey === ctx.key) { this.snapshot = snapshot; this.diff = diff; }
-      const content = buildRequest(ctx.token, ctx.combat, {
+      const { content, refs } = buildRequest(ctx.token, ctx.combat, {
         budget: ctx.budget,
         actions: ctx.actions,
         turnNote: ctx.turnNote,
@@ -957,10 +1648,11 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
         diff,
         lastPlan: ctx.record?.plan ? { ...ctx.record.plan, round: ctx.record.round } : null,
       });
-      const plan = await askClaude(content);
+      const plan = await askClaude(content, refs);
       // Saved under the creature and combat that asked, whatever the window shows now
       if (ctx.combatId) await Store.setPlan(ctx.combatId, ctx.token.id, ctx.round, plan);
       this.results.set(ctx.key, { plan });
+      this.runs.delete(ctx.key);
       if (this.turnKey !== ctx.key) ui.notifications.info(`Monster Advisor: the plan for ${ctx.token.name} is ready.`);
     } catch (err) {
       console.error(`${MODULE_ID} |`, err);
@@ -981,6 +1673,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     const plan = { ...this.record.plan, reused: true };
     if (this.combatId) await Store.setPlan(this.combatId, this.token.id, this.snapshot.round, this.record.plan);
     this.results.set(this.turnKey, { plan });
+    this.runs.delete(this.turnKey);
     this.render();
   }
 
@@ -999,6 +1692,33 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
       content: `<h3>${esc(this.token.name)}</h3>${this.#planHTML(plan, { forChat: true })}`,
       whisper: [game.user.id],
     });
+  }
+
+  static async #onRunPlan() {
+    const plan = this.current?.plan;
+    if (!plan || !this.token) return;
+    let run = this.runs.get(this.turnKey);
+    if (!run || run.state === "ready") {
+      run = new TurnRunner(this.token, plan, { autoDamage: game.settings.get(MODULE_ID, "autoDamage") });
+      this.runs.set(this.turnKey, run);
+    }
+    await run.run(() => this.render());
+  }
+
+  static async #onContinueRun() {
+    await this.runs.get(this.turnKey)?.continue(() => this.render());
+  }
+
+  static async #onSkipStep() {
+    await this.runs.get(this.turnKey)?.skip(() => this.render());
+  }
+
+  static #onStopRun() {
+    this.runs.get(this.turnKey)?.stop(() => this.render());
+  }
+
+  static async #onEndTurn() {
+    if (game.combat?.combatant?.tokenId === this.token?.id) await game.combat.nextTurn();
   }
 
   static async #onNarrate() {

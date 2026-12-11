@@ -1,0 +1,15 @@
+{
+  "_id": "JsuWp7ipwEIlFBMz",
+  "_key": "!macros!JsuWp7ipwEIlFBMz",
+  "name": "Vizier: Open Advisor",
+  "type": "script",
+  "img": "icons/svg/book.svg",
+  "scope": "global",
+  "command": "// Opens the Monster Advisor for the creature whose turn it is (or the selected token).\nif (!game.monsterAdvisor) return ui.notifications.warn(\"Vizier: this macro is for the GM, with the PF2e Vizier module enabled.\");\ngame.monsterAdvisor.open();\n",
+  "folder": null,
+  "sort": 100000,
+  "ownership": {
+    "default": 0
+  },
+  "flags": {}
+}

@@ -2,7 +2,7 @@
   "id": "pf2e-vizier",
   "title": "PF2e Vizier: Monster Advisor",
   "description": "A GM-only window that asks Claude to suggest a monster's turn, using what the creature can see, its standing orders, and what changed since its last turn.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "authors": [
     {
       "name": "Eric"
@@ -29,6 +29,19 @@
   ],
   "styles": [
     "styles/advisor.css"
+  ],
+  "packs": [
+    {
+      "name": "vizier-macros",
+      "label": "Vizier Macros",
+      "path": "packs/vizier-macros",
+      "type": "Macro",
+      "ownership": {
+        "PLAYER": "NONE",
+        "ASSISTANT": "OWNER"
+      },
+      "flags": {}
+    }
   ],
   "url": "https://github.com/notenoughheatsinks/pf2e-vizier",
   "manifest": "https://github.com/notenoughheatsinks/pf2e-vizier/releases/latest/download/module.json",

@@ -1,6 +1,6 @@
 # PF2e Vizier: Monster Advisor
 
-A GM-only window for Foundry VTT (v13–v14, PF2e) that asks Claude to suggest a monster's turn. Version 0.2: it suggests a turn, and you carry it out.
+A GM-only window for Foundry VTT (v13–v14, PF2e) that asks Claude to suggest a monster's turn. Version 0.3: it suggests a turn, and with one click runs the rolls for you, pausing for anything you need to do by hand.
 
 ## What it does
 
@@ -10,6 +10,37 @@ A GM-only window for Foundry VTT (v13–v14, PF2e) that asks Claude to suggest a
 - **Ask Claude** sends the creature's real options, what it can perceive, your notes, last turn's plan and the list of changes. Claude replies with a numbered plan, a reaction to hold, its reasoning, an alternative, a morale state and a line of narration. Every field is checked before it's shown, and the window warns you if the plan uses more actions than the creature has.
 - **Whisper to me** posts the plan to you only. **Post narration** posts the narration publicly, under your name, so a monster's name the players don't know yet isn't revealed.
 - If you switch to another creature while Claude is thinking, the reply is still filed under the creature that asked, and you get a notice when it's ready.
+
+## Running a plan (new in 0.3)
+
+Press **Approve & run** under a plan, and Vizier works through the steps in order:
+
+- **Strikes** roll against the planned target, with the multiple attack penalty applied automatically (agile included), then roll damage on a hit or crit (you can turn that off in settings).
+- **Abilities** go through PF2e's own "use" path: they spend a use if they have a frequency and post their card. If the ability has a self-effect, apply it with the card's **Apply** button. Resolve saves and damage from the card as usual.
+- **Spells** are cast through the creature's spellcasting entry, spending the slot or innate use, and post their card. If there's no slot or use left, the step is marked as not cast.
+- **Trip, Grapple, Shove, Disarm, Reposition, Escape, Demoralize, Feint, Seek, Take Cover** and **Create a Diversion** (Gesture) roll through PF2e's own actions. Attack-trait ones use and raise the multiple attack penalty.
+- **Stand**, **Drop Prone** and **Raise a Shield** apply their effects directly.
+- **Movement** and anything else (Interact, Ready, Recall Knowledge, Sustain, or a step Claude couldn't tie to a real option) **pauses** with a note. Do it yourself, then press **Continue**.
+
+If a planned target is down or gone when its step comes up, the run pauses. Target someone else and press **Continue** (later steps aimed at the same creature switch too), or **Skip** the step. If a melee Strike or Trip/Grapple/Shove target is out of reach, the run pauses with the distance; move the token and press **Continue** to try again. **Stop** ends the run. When the run finishes on the creature's own turn, **End turn** advances the tracker.
+
+Roll dialogs are skipped during a run, whatever your PF2e dialog settings.
+
+## Mob Routine: the same turn, every turn (new in 0.3)
+
+For minions you don't need Claude for. The module includes a **Vizier Macros** compendium; drag these onto your hotbar or Stream Deck:
+
+| Macro | What it does |
+|---|---|
+| **Vizier: Mob Routine Setup** | Select one token, then pick up to four steps its creature type repeats each turn: Strikes, abilities, spells, or basic actions like Trip and Demoralize. Also set default actions, targeting (nearest, spread out, random, or all on one PC) and whether to repeat steps to fill leftover actions. Every copy of that creature shares the routine. |
+| **Vizier: Mob Turn** | Runs the routine for the creature whose turn it is (or the selected tokens), after asking how many actions to spend. |
+| **Vizier: Mob Turn (1, 2 or 3 actions)** | Same, with no dialog. Make it one button press per turn. |
+| **Vizier: Mob Turn (3 actions, end turn)** | Runs it, then advances the combat tracker. |
+| **Vizier: Open Advisor** | Opens the Monster Advisor window. |
+
+A mob turn uses the same runner as **Approve & run**, but it never stops to ask. If a target is down or out of reach, it picks another enemy in reach; if there's none, it skips the step. A recap of hits, misses and anything skipped is whispered to you when several creatures acted or something was skipped.
+
+From a macro or the console: `game.monsterAdvisor.mobSetup()`, `game.monsterAdvisor.mobRun(actions, { endTurn })`.
 
 ## Action counts
 
@@ -30,7 +61,7 @@ You can always change the action count yourself.
 
 ## Privacy
 
-Orders, notes, plans and snapshots are stored **only in your browser** (Foundry client storage). They're never written to actors or the combat, so players' browsers never receive them. The last ten encounters are kept. The flip side: they don't follow you to a different browser or computer.
+Orders, notes, Mob Routines, plans and snapshots are stored **only in your browser** (Foundry client storage). They're never written to actors or the combat, so players' browsers never receive them. The last ten encounters are kept. The flip side: they don't follow you to a different browser or computer.
 
 ## What gets sent to Claude
 
@@ -48,7 +79,7 @@ In settings you can switch to "Everything" to also send exact PC HP, AC, saves a
 - **Model**: Sonnet (recommended), Haiku (fastest and cheapest) or Opus (strongest).
 - **What monsters know**: "observed" or "everything".
 - **Table guidance**: your house style, sent with every request.
-- **Open on hostile NPC turns**, **Ask automatically on major changes** (off by default) and **Include recent public chat**.
+- **Open on hostile NPC turns**, **Ask automatically on major changes** (off by default), **Roll damage automatically on hits** (on by default) and **Include recent public chat**.
 
 ## Installing
 
@@ -67,13 +98,16 @@ A GitHub Actions workflow (`.github/workflows/release.yml`) builds and publishes
 2. Either tag and push (`git tag v0.2.1 && git push origin main v0.2.1`), or on GitHub go to **Releases → Draft a new release**, type `v0.2.1` as a new tag on `main`, and **Publish**.
 3. The workflow checks that the tag matches the version, builds `module.zip`, and publishes a release with `module.json` and `module.zip` attached. In Foundry, **Check for Updates** then finds the new version.
 
-## Also in this repo
+## Development
 
-`macros/` holds the **Mob Routine** macros (Setup and Run): per-creature routines that roll Strikes with the multiple attack penalty and damage, and post ability cards.
+Run the tests with `node tests/<name>.test.mjs` (executor, mob-routine, privacy-and-turns). They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
+
+The macro compendium is built from the JSON files in `packs-src/` by `node tools/build-packs.mjs` (after `npm install --no-save @foundryvtt/foundryvtt-cli`). The release workflow does this automatically.
 
 ## Known limits
 
-- It suggests; it doesn't move tokens or roll.
+- It doesn't move tokens yet; movement steps pause for you.
+- It doesn't roll reactions.
 - Recharge abilities and prepared spell slots aren't tracked. Add those to Fight notes or This turn.
 - It can't see walls, terrain or special senses. Mention cover, chokepoints and senses in notes.
 - Turn-end snapshots are recorded only when the turn advances in the combat tracker on your client.
