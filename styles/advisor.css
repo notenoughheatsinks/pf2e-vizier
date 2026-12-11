@@ -41,3 +41,11 @@
 .pf2e-monster-advisor .ma-hint { font-size: 0.8em; opacity: 0.75; margin: 0; }
 .pf2e-monster-advisor .ma-buttons { flex-wrap: wrap; }
 .pf2e-monster-advisor .ma-buttons .ma-hint { flex-basis: 100%; }
+.pf2e-monster-advisor .ma-active { background: rgba(120, 160, 255, 0.12); border-radius: 3px; }
+.pf2e-monster-advisor .ma-status { width: 1.1em; text-align: center; }
+.pf2e-monster-advisor .ma-done { color: #3a3; }
+.pf2e-monster-advisor .ma-waiting { color: #d90; }
+.pf2e-monster-advisor .ma-failed { color: #d33; }
+.pf2e-monster-advisor .ma-skipped { opacity: 0.5; }
+.pf2e-monster-advisor .ma-step-result { font-size: 0.85em; font-style: italic; opacity: 0.85; }
+.pf2e-monster-advisor .ma-run { font-weight: bold; }
