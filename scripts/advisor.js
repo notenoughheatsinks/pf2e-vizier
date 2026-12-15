@@ -153,6 +153,16 @@ Hooks.once("init", () => {
     hint: "Post a public line naming the PCs who can react, so players get the prompt too. The monster's name is shown only if its nameplate is visible to players.",
     scope: "world", config: true, restricted: true, type: Boolean, default: true,
   });
+  reg("promptPlayers", {
+    name: "Ask players to declare reactions",
+    hint: "At a reaction check, each eligible PC's logged-in owner gets a pop-up to declare a reaction (which interrupts the run) or pass. PCs with no one logged in stay with you.",
+    scope: "world", config: true, restricted: true, type: Boolean, default: true,
+  });
+  reg("autoContinueOnPass", {
+    name: "Continue automatically when every player passes",
+    hint: "If everyone asked clicks No reaction (and no PC without a logged-in player could react), the run carries on without waiting for you.",
+    scope: "world", config: true, restricted: true, type: Boolean, default: true,
+  });
   reg("autoDamage", {
     name: "Roll damage automatically on hits",
     hint: "When you run a plan, Strikes that hit or crit roll their damage right away.",
@@ -173,6 +183,8 @@ Hooks.once("init", () => {
 });
 
 Hooks.once("ready", () => {
+  // Every client listens: players answer reaction prompts, the GM collects the answers
+  game.socket?.on?.(SOCKET, onSocketMessage);
   if (!game.user.isGM) return;
   game.monsterAdvisor = {
     open: (token) => MonsterAdvisor.open(token),
@@ -192,8 +204,15 @@ Hooks.on("renderSettingsConfig", (app, html) => {
   } else if (keyInput) keyInput.type = "password";
 });
 
+// A new fight starts with everyone's reaction available
+Hooks.on("deleteCombat", () => reactionUsed.clear());
+
 Hooks.on("updateCombat", async (combat, changed) => {
   if (!game.user.isGM || !("turn" in changed || "round" in changed)) return;
+
+  // A creature's reaction comes back at the start of its own turn
+  const startingActor = combat.combatant?.actorId;
+  if (startingActor) reactionUsed.delete(startingActor);
 
   // 1. Record the board as the previous creature's turn ends (forward moves only)
   const prev = combat.previous;
@@ -961,9 +980,11 @@ function reactionWatchers(monster, act) {
   const party = relevantOthers(monster, game.combat).filter((t) => isPartySide(t) && !isDown(t.actor));
   const out = [];
   for (const pc of party) {
+    if (reactionUsed.has(pc.actor.id)) continue; // already reacted since its last turn
     const reach = pc.actor.getReach?.({ action: "attack" }) ?? 5;
     const toMonster = dist(pc, monster);
     const names = [];
+    const reactions = [];
     for (const r of reactionsOf(pc.actor)) {
       const has = (c) => r.cats.includes(c);
       let ok = false;
@@ -995,9 +1016,12 @@ function reactionWatchers(monster, act) {
       if (!ok && act.ranged && (has("ranged") || has("provoke")) && near(r.range)) ok = true;
       if (!ok && act.spell && has("spell") && near(r.range ?? 60)) ok = true;
       if (!ok && act.save && has("save") && toMonster <= 120) ok = true;
-      if (ok) names.push(note ? `${r.name} (${note})` : r.name);
+      if (ok) {
+        names.push(note ? `${r.name} (${note})` : r.name);
+        reactions.push({ id: r.id, name: r.name, note });
+      }
     }
-    if (names.length) out.push({ token: pc, names });
+    if (names.length) out.push({ token: pc, names, reactions });
   }
   return out;
 }
@@ -1106,6 +1130,155 @@ async function reactionsPanel() {
   ui.notifications.info(result === "reset" ? "Vizier: reaction triggers reset to detected." : "Vizier: reaction triggers saved.");
 }
 
+/* ------------------------------------------------------------------ */
+/*  Player reaction prompts (over the module's socket)                 */
+/* ------------------------------------------------------------------ */
+
+const SOCKET = `module.${MODULE_ID}`;
+
+/** PCs who've used their reaction since their last turn started (actor ids) */
+const reactionUsed = new Set();
+
+/** The GM's side: open prompts and the answers coming back */
+const ReactionPrompts = {
+  open: new Map(), // prompt id → { id, asks, answers: Map(actorId → reaction name | null), onChange }
+
+  /**
+   * Ask each eligible PC's logged-in owner whether they react.
+   * @returns the prompt, or null if no PC has an active player
+   */
+  start(monster, act, hits, onChange) {
+    const asks = [];
+    for (const h of hits) {
+      const users = game.users
+        .filter((u) => u.active && !u.isGM && h.token.actor.testUserPermission?.(u, "OWNER"))
+        .map((u) => u.id);
+      if (users.length) asks.push({ users, actorId: h.token.actor.id, actorName: h.token.name, reactions: h.reactions ?? [] });
+    }
+    if (!asks.length) return null;
+    const id = foundry.utils.randomID?.() ?? Math.random().toString(36).slice(2, 18);
+    const prompt = {
+      id,
+      asks,
+      answers: new Map(),
+      // Every PC that can react has a player being asked (none are left to the GM)
+      allAsked: asks.length === hits.length,
+      onChange,
+    };
+    this.open.set(id, prompt);
+    game.socket.emit(SOCKET, { type: "ask", id, text: promptText(monster, act), asks });
+    return prompt;
+  },
+
+  /** An answer arrived from a player */
+  receive(msg) {
+    const prompt = this.open.get(msg.id);
+    if (!prompt || prompt.answers.has(msg.actorId)) return;
+    const ask = prompt.asks.find((a) => a.actorId === msg.actorId);
+    if (!ask) return;
+    const declared = typeof msg.declared === "string" ? msg.declared.slice(0, 80) : null;
+    prompt.answers.set(msg.actorId, declared);
+    if (declared) {
+      reactionUsed.add(msg.actorId);
+      ui.notifications.info(`${ask.actorName} declares ${declared}!`);
+    }
+    // Close the same question on any other screen that owns this PC
+    game.socket.emit(SOCKET, { type: "close", id: msg.id, actorId: msg.actorId });
+    prompt.onChange?.(prompt);
+  },
+
+  /** The run moved on: close whatever players still have open */
+  close(prompt) {
+    if (!prompt || !this.open.has(prompt.id)) return;
+    this.open.delete(prompt.id);
+    game.socket.emit(SOCKET, { type: "close", id: prompt.id });
+  },
+};
+
+/** Status of a prompt, for the GM: who's deciding, who passed, who declared */
+function promptStatus(prompt) {
+  const lines = prompt.asks.map((a) => {
+    const ans = prompt.answers.get(a.actorId);
+    return `${a.actorName}: ${ans === undefined ? "deciding…" : ans ? `declared ${ans}` : "no reaction"}`;
+  });
+  const declared = [...prompt.answers.values()].some(Boolean);
+  const allAnswered = prompt.asks.every((a) => prompt.answers.has(a.actorId));
+  return { text: lines.join("; "), declared, allAnswered };
+}
+
+/** One line describing what the monster is about to do, safe to show players */
+function promptText(monster, act) {
+  const D = CONST.TOKEN_DISPLAY_MODES ?? {};
+  const who = [D.HOVER, D.ALWAYS].includes(monster.document.displayName) ? monster.name : "An enemy";
+  const verb = act.spell ? "cast a spell" : act.attack ? "attack" : act.targeted ? "act against" : act.provoke ? "move or act" : "act";
+  const against = (act.attack || act.targeted) && act.target ? ` ${act.target.name}` : "";
+  return `${who} is about to ${verb}${against}.`;
+}
+
+/** Players' side: dialogs currently on this screen, by "promptId|actorId" */
+const openPlayerPrompts = new Map();
+
+function onSocketMessage(msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "ask") {
+    for (const ask of msg.asks ?? []) if (ask.users?.includes(game.user.id)) showPlayerPrompt(msg, ask);
+  } else if (msg.type === "answer") {
+    if (game.user.isGM) ReactionPrompts.receive(msg);
+  } else if (msg.type === "close") {
+    for (const [key, dlg] of openPlayerPrompts) {
+      const [id, actorId] = key.split("|");
+      if (id === msg.id && (!msg.actorId || msg.actorId === actorId)) {
+        openPlayerPrompts.delete(key);
+        dlg.close?.();
+      }
+    }
+  }
+}
+
+function showPlayerPrompt(msg, ask) {
+  const key = `${msg.id}|${ask.actorId}`;
+  if (openPlayerPrompts.has(key)) return;
+  const { DialogV2 } = foundry.applications.api;
+  const list = ask.reactions
+    .map((r) => `<li><b>${esc(r.name)}</b>${r.note ? ` <i>(${esc(r.note)})</i>` : ""}</li>`)
+    .join("");
+  const buttons = [
+    ...ask.reactions.map((r) => ({ action: `react:${r.id}`, label: r.name, icon: "fa-solid fa-bolt" })),
+    { action: "pass", label: "No reaction", default: true },
+  ];
+  const dlg = new DialogV2({
+    window: { title: `Reaction? ${ask.actorName}`, icon: "fa-solid fa-bolt" },
+    position: { width: 380 },
+    content: `<p>${esc(msg.text)}</p><p><b>${esc(ask.actorName)}</b> can react:</p><ul>${list}</ul>`,
+    buttons,
+    submit: (result) => answerPrompt(msg.id, ask, result),
+  });
+  // Closing the prompt with its X counts as passing (unless the GM closed it, or they already answered)
+  dlg.addEventListener?.("close", () => {
+    if (openPlayerPrompts.get(key) === dlg) answerPrompt(msg.id, ask, "pass");
+  });
+  openPlayerPrompts.set(key, dlg);
+  dlg.render({ force: true });
+  try {
+    foundry.audio?.AudioHelper?.play?.({ src: "sounds/notify.wav", volume: 0.8 }, false);
+  } catch (e) { /* no sound is fine */ }
+}
+
+async function answerPrompt(id, ask, result) {
+  openPlayerPrompts.delete(`${id}|${ask.actorId}`);
+  let declared = null;
+  if (typeof result === "string" && result.startsWith("react:")) {
+    const itemId = result.slice("react:".length);
+    const item = game.actors.get(ask.actorId)?.items?.get(itemId);
+    declared = item?.name ?? ask.reactions.find((r) => r.id === itemId)?.name ?? "a reaction";
+    // Show the table what they're doing
+    try {
+      await item?.toMessage?.(null, { create: true });
+    } catch (e) { /* the declaration still counts */ }
+  }
+  game.socket.emit(SOCKET, { type: "answer", id, actorId: ask.actorId, userId: game.user.id, declared });
+}
+
 /**
  * Runs a plan's steps in order, rolling what it can and pausing for anything the GM
  * must do by hand (movement, a fresh target, actions it can't automate).
@@ -1116,7 +1289,10 @@ class TurnRunner {
    * @param {object} [options.auto]  Unattended mode (Mob Routine): instead of pausing, re-pick a target
    *   with auto.pickTarget(step, { inReach }) or skip the step and note why.
    */
-  constructor(token, plan, { autoDamage = true, auto = null, delayMs = 0, reactionChecks = false, announceReactions = false } = {}) {
+  constructor(token, plan, {
+    autoDamage = true, auto = null, delayMs = 0,
+    reactionChecks = false, announceReactions = false, promptPlayers = false, autoContinueOnPass = true,
+  } = {}) {
     this.token = token;
     this.plan = plan;
     this.autoDamage = autoDamage;
@@ -1128,6 +1304,9 @@ class TurnRunner {
     this.delayMs = delayMs;
     this.reactionChecks = reactionChecks;
     this.announceReactions = announceReactions;
+    this.promptPlayers = promptPlayers;
+    this.autoContinueOnPass = autoContinueOnPass;
+    this.onUpdate = () => {};
     this.tally = { crit: 0, hit: 0, miss: 0, critMiss: 0 };
     this.state = "ready"; // ready | running | waiting | done | stopped
   }
@@ -1141,6 +1320,7 @@ class TurnRunner {
   }
 
   async run(onUpdate = () => {}) {
+    this.onUpdate = onUpdate;
     if (this.state === "running" || this.state === "done" || this.state === "stopped") return;
     this.state = "running";
     onUpdate();
@@ -1162,7 +1342,16 @@ class TurnRunner {
       if (step.status === "done" || step.status === "failed") acted = true;
       onUpdate();
       if (step.status === "waiting" && step.waitFor === "reaction" && this.auto?.confirmReaction) {
-        const go = await this.auto.confirmReaction(this.token, step);
+        const go = await new Promise((resolve) => {
+          const asked = this.auto.confirmReaction(this.token, step);
+          step.autoResolve = (value) => {
+            step.autoResolve = null;
+            asked?.close?.();
+            resolve(value);
+          };
+          Promise.resolve(asked?.result ?? asked).then((value) => step.autoResolve?.(!!value));
+        });
+        ReactionPrompts.close(step.prompt);
         if (go) {
           step.reactionCleared = true;
           step.status = "pending";
@@ -1221,6 +1410,7 @@ class TurnRunner {
       step.status = "pending";
       step.retrying = true;
     } else if (step.waitFor === "reaction") {
+      ReactionPrompts.close(step.prompt);
       step.reactionCleared = true; // players had their chance; now do the action
       step.status = "pending";
       step.retrying = true;
@@ -1239,6 +1429,7 @@ class TurnRunner {
   async skip(onUpdate) {
     const step = this.current;
     if (!step || this.state === "running") return;
+    ReactionPrompts.close(step.prompt);
     step.status = "skipped";
     step.result = "Skipped.";
     this.index++;
@@ -1248,6 +1439,7 @@ class TurnRunner {
 
   stop(onUpdate) {
     if (this.state === "running") return;
+    ReactionPrompts.close(this.current?.prompt);
     for (const s of this.steps.slice(this.index)) if (s.status === "pending" || s.status === "waiting") s.status = "skipped";
     aimAt(null);
     this.state = "stopped";
@@ -1284,7 +1476,27 @@ class TurnRunner {
       await announceReactionCheck(this.token, act, hits);
     }
     const who = hits.map((h) => `${h.token.name}: ${h.names.join(", ")}`).join("; ");
-    return this.#wait(`Reaction check: ${who}. Let players react, then press Continue.`, "reaction");
+    if (this.promptPlayers && !step.prompt) {
+      step.prompt = ReactionPrompts.start(this.token, act, hits, (prompt) => this.#onPromptChange(step, prompt));
+    }
+    const asking = step.prompt ? " Players are being asked." : "";
+    return this.#wait(`Reaction check: ${who}.${asking} Let players react, then press Continue.`, "reaction");
+  }
+
+  /** A player answered: show it, and carry on by itself if everyone passed */
+  #onPromptChange(step, prompt) {
+    if (this.current !== step || step.status !== "waiting") return;
+    const { text, declared, allAnswered } = promptStatus(prompt);
+    step.result = declared
+      ? `Reaction declared. ${text}. Resolve it, then press Continue (or Skip if it stops the action).`
+      : `Reaction check: ${text}.${allAnswered ? "" : " Waiting on players…"}`;
+    const everyonePassed = allAnswered && !declared && prompt.allAsked;
+    if (everyonePassed && this.autoContinueOnPass) {
+      if (step.autoResolve) step.autoResolve(true);
+      else if (this.state === "waiting") this.continue(this.onUpdate);
+      return;
+    }
+    this.onUpdate();
   }
 
   /** The step's intended target if it has one and it's still up; never pauses */
@@ -1694,21 +1906,30 @@ async function mobRun(actions = null, { endTurn = false } = {}) {
         delayMs: actionDelayMs(),
         reactionChecks: game.settings.get(MODULE_ID, "reactionChecks"),
         announceReactions: game.settings.get(MODULE_ID, "announceReactions"),
+        promptPlayers: game.settings.get(MODULE_ID, "promptPlayers"),
+        autoContinueOnPass: game.settings.get(MODULE_ID, "autoContinueOnPass"),
         auto: {
           pickTarget: (step, { inReach }) => mobPickTarget(t, mode === "focus" ? "nearest" : mode, { inReach, groupId: id }),
           // A mob turn has no window, so reaction checks ask in a small dialog
-          confirmReaction: async (token, step) => {
+          // Players may answer first (everyone passes → carry on); close() dismisses this dialog then
+          confirmReaction: (token, step) => {
             const { DialogV2 } = foundry.applications.api;
-            const choice = await DialogV2.wait({
-              window: { title: `Reaction check: ${token.name}` },
-              content: `<p><b>${esc(step.what)}</b></p><p>${esc(step.result)}</p>`,
-              buttons: [
-                { action: "go", label: "Continue", default: true },
-                { action: "skip", label: "Skip this action" },
-              ],
-              rejectClose: false,
+            let dialog;
+            const result = new Promise((resolve) => {
+              dialog = new DialogV2({
+                window: { title: `Reaction check: ${token.name}` },
+                content: `<p><b>${esc(step.what)}</b></p><p>${esc(step.result)}</p>`,
+                buttons: [
+                  { action: "go", label: "Continue", default: true },
+                  { action: "skip", label: "Skip this action" },
+                ],
+                submit: (choice) => resolve(choice === "go"),
+              });
+              // Dismissed with the X: go ahead, as with the default button
+              dialog.addEventListener?.("close", () => resolve(true));
+              dialog.render({ force: true });
             });
-            return choice === "go";
+            return { result, close: () => dialog?.close?.() };
           },
         },
       });
@@ -2112,6 +2333,8 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
         delayMs: actionDelayMs(),
         reactionChecks: game.settings.get(MODULE_ID, "reactionChecks"),
         announceReactions: game.settings.get(MODULE_ID, "announceReactions"),
+        promptPlayers: game.settings.get(MODULE_ID, "promptPlayers"),
+        autoContinueOnPass: game.settings.get(MODULE_ID, "autoContinueOnPass"),
       });
       this.runs.set(this.turnKey, run);
     }
