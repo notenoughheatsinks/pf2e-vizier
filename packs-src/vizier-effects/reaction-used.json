@@ -1,0 +1,48 @@
+{
+  "_id": "ImhMja66dk0PIQnC",
+  "_key": "!items!ImhMja66dk0PIQnC",
+  "name": "Reaction Used",
+  "type": "effect",
+  "img": "systems/pf2e/icons/actions/Reaction.webp",
+  "system": {
+    "slug": "vizier-reaction-used",
+    "description": {
+      "value": "<p>This creature has used its reaction. It gets it back at the start of its next turn, when PF2e Vizier removes this effect.</p>"
+    },
+    "duration": {
+      "value": -1,
+      "unit": "unlimited",
+      "expiry": null,
+      "sustained": false
+    },
+    "level": {
+      "value": 1
+    },
+    "publication": {
+      "license": "ORC",
+      "remaster": true,
+      "title": "PF2e Vizier"
+    },
+    "rules": [],
+    "start": {
+      "initiative": null,
+      "value": 0
+    },
+    "tokenIcon": {
+      "show": true
+    },
+    "traits": {
+      "value": []
+    }
+  },
+  "folder": null,
+  "sort": 0,
+  "ownership": {
+    "default": 0
+  },
+  "flags": {
+    "pf2e-vizier": {
+      "reactionUsed": true
+    }
+  }
+}

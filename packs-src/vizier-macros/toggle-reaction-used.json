@@ -1,0 +1,15 @@
+{
+  "_id": "DXAj9GFEXWrvBdPF",
+  "_key": "!macros!DXAj9GFEXWrvBdPF",
+  "name": "Vizier: Toggle Reaction Used",
+  "type": "script",
+  "img": "systems/pf2e/icons/actions/Reaction.webp",
+  "scope": "global",
+  "command": "// Select tokens, then mark them as having used their reaction (or give it back).\n// Vizier removes the effect by itself at the start of each creature's next turn.\nif (!game.monsterAdvisor) return ui.notifications.warn(\"Vizier: this macro is for the GM, with the PF2e Vizier module enabled.\");\ngame.monsterAdvisor.toggleReactionUsed();\n",
+  "folder": null,
+  "sort": 900000,
+  "ownership": {
+    "default": 0
+  },
+  "flags": {}
+}

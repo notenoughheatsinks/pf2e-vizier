@@ -163,6 +163,16 @@ Hooks.once("init", () => {
     hint: "If everyone asked clicks No reaction (and no PC without a logged-in player could react), the run carries on without waiting for you.",
     scope: "world", config: true, restricted: true, type: Boolean, default: true,
   });
+  reg("reactionEffect", {
+    name: "Mark used reactions with an effect",
+    hint: "When a character declares a reaction, put a Reaction Used effect on them so the whole table can see it. Vizier removes it at the start of their next turn, and when the encounter ends.",
+    scope: "world", config: true, restricted: true, type: Boolean, default: true,
+  });
+  reg("markReactionCards", {
+    name: "Count reaction cards posted in chat",
+    hint: "During an encounter, a player character who posts one of their reactions to chat (from their sheet, or a macro) is marked as having used their reaction, even if Vizier didn't ask.",
+    scope: "world", config: true, restricted: true, type: Boolean, default: true,
+  });
   reg("autoDamage", {
     name: "Roll damage automatically on hits",
     hint: "When you run a plan, Strikes that hit or crit roll their damage right away.",
@@ -200,6 +210,7 @@ Hooks.once("ready", () => {
     mobSetup: (token) => mobSetup(token),
     mobRun: (actions = null, options = {}) => mobRun(actions, options),
     reactions: () => reactionsPanel(),
+    toggleReactionUsed: (tokens) => toggleReactionUsed(tokens),
   };
 });
 
@@ -214,14 +225,36 @@ Hooks.on("renderSettingsConfig", (app, html) => {
 });
 
 // A new fight starts with everyone's reaction available
-Hooks.on("deleteCombat", () => reactionUsed.clear());
+Hooks.on("deleteCombat", async (combat) => {
+  reactionUsed.clear();
+  for (const c of combat?.combatants ?? []) await clearReactionUsed(c.actor);
+});
+
+// A reaction card posted during an encounter counts as using it
+Hooks.on("createChatMessage", (message) => {
+  if (!isActiveGM() || !game.settings.get(MODULE_ID, "markReactionCards")) return;
+  const combat = game.combat;
+  if (!combat?.started) return;
+  const item = message?.item;
+  if (item?.system?.actionType?.value !== "reaction") return;
+  const actor = item.actor ?? message.actor;
+  if (actor?.type !== "character") return;
+  if (!combat.combatants?.some?.((c) => c.actor === actor || c.actorId === actor.id)) return;
+  markReactionUsed(actor);
+});
+
+// Someone removed the effect by hand: their reaction is available again
+Hooks.on("deleteItem", (item) => {
+  if (isReactionEffect(item) && item.actor) reactionUsed.delete(item.actor.id);
+});
 
 Hooks.on("updateCombat", async (combat, changed) => {
   if (!game.user.isGM || !("turn" in changed || "round" in changed)) return;
 
   // A creature's reaction comes back at the start of its own turn
-  const startingActor = combat.combatant?.actorId;
-  if (startingActor) reactionUsed.delete(startingActor);
+  const startingId = combat.combatant?.actorId;
+  if (startingId) reactionUsed.delete(startingId);
+  await clearReactionUsed(combat.combatant?.actor ?? (startingId ? game.actors?.get?.(startingId) : null));
 
   // 1. Record the board as the previous creature's turn ends (forward moves only)
   const prev = combat.previous;
@@ -993,7 +1026,7 @@ function reactionWatchers(monster, act) {
   const party = relevantOthers(monster, game.combat).filter((t) => isPartySide(t) && !isDown(t.actor) && !ignored.has(t.actor.id));
   const out = [];
   for (const pc of party) {
-    if (reactionUsed.has(pc.actor.id)) continue; // already reacted since its last turn
+    if (reactionSpent(pc.actor)) continue; // already reacted since its last turn
     const reach = pc.actor.getReach?.({ action: "attack" }) ?? 5;
     const toMonster = dist(pc, monster);
     const names = [];
@@ -1199,6 +1232,106 @@ const SOCKET = `module.${MODULE_ID}`;
 /** PCs who've used their reaction since their last turn started (actor ids) */
 const reactionUsed = new Set();
 
+/* The Reaction Used effect: shows the table who has reacted. Vizier removes it at the
+   start of the character's next turn itself; PF2e's round-based durations would clear it
+   a turn early or late, depending on initiative order. */
+const REACTION_EFFECT_SLUG = "vizier-reaction-used";
+
+/** Data for the effect (the same effect ships in the Vizier Effects compendium) */
+function reactionEffectData() {
+  return {
+    type: "effect",
+    name: "Reaction Used",
+    img: "systems/pf2e/icons/actions/Reaction.webp",
+    system: {
+      slug: REACTION_EFFECT_SLUG,
+      description: {
+        value: "<p>This creature has used its reaction. It gets it back at the start of its next turn, when PF2e Vizier removes this effect.</p>",
+      },
+      duration: { value: -1, unit: "unlimited", expiry: null, sustained: false },
+      tokenIcon: { show: true },
+      rules: [],
+      traits: { value: [] },
+    },
+    flags: { [MODULE_ID]: { reactionUsed: true } },
+  };
+}
+
+const isReactionEffect = (item) =>
+  item?.type === "effect" && (item.slug ?? item.system?.slug) === REACTION_EFFECT_SLUG;
+const reactionEffectOf = (actor) => (actor?.itemTypes?.effect ?? []).find(isReactionEffect) ?? null;
+
+/** Has this creature used its reaction since its last turn started? (by Vizier, or the effect on its sheet) */
+const reactionSpent = (actor) => !!actor && (reactionUsed.has(actor.id) || !!reactionEffectOf(actor));
+
+/** Only one GM changes shared documents, so two GMs don't add the effect twice */
+function isActiveGM() {
+  if (!game.user.isGM) return false;
+  const active = game.users?.activeGM;
+  return !active || active.id === game.user.id;
+}
+
+/** The creature in this encounter with that actor id (the token's own actor if unlinked) */
+function combatActor(actorId) {
+  const c = game.combat?.combatants?.find?.((x) => x.actorId === actorId);
+  return c?.actor ?? game.actors?.get?.(actorId) ?? null;
+}
+
+const markingEffect = new Set();
+/**
+ * Note that a creature used its reaction, and put the effect on it.
+ * @param {boolean} [options.manual]  the GM asked: add the effect even if the setting is off
+ */
+async function markReactionUsed(actor, { manual = false } = {}) {
+  if (!actor) return;
+  reactionUsed.add(actor.id);
+  if (!(manual ? game.user.isGM : isActiveGM())) return;
+  if (!manual && !game.settings.get(MODULE_ID, "reactionEffect")) return;
+  const key = actor.uuid ?? actor.id;
+  // A declaration and its chat card arrive together: add the effect once
+  if (reactionEffectOf(actor) || markingEffect.has(key)) return;
+  markingEffect.add(key);
+  try {
+    await actor.createEmbeddedDocuments("Item", [reactionEffectData()]);
+  } catch (err) {
+    console.error(`${MODULE_ID} | couldn't add Reaction Used to ${actor.name}`, err);
+  } finally {
+    markingEffect.delete(key);
+  }
+}
+
+/** Give a creature its reaction back, and take the effect off */
+async function clearReactionUsed(actor, { manual = false } = {}) {
+  if (!actor) return;
+  reactionUsed.delete(actor.id);
+  if (!(manual ? game.user.isGM : isActiveGM())) return;
+  const effect = reactionEffectOf(actor);
+  if (!effect) return;
+  try {
+    await actor.deleteEmbeddedDocuments("Item", [effect.id]);
+  } catch (err) {
+    /* already removed by someone else */
+  }
+}
+
+/** GM macro: flip Reaction Used on the selected tokens */
+async function toggleReactionUsed(tokens = canvas.tokens?.controlled ?? []) {
+  if (!game.user.isGM) return;
+  const list = [...(tokens ?? [])].filter((t) => t?.actor);
+  if (!list.length) return ui.notifications.warn("Vizier: select the tokens to mark or unmark.");
+  const out = [];
+  for (const t of list) {
+    if (reactionSpent(t.actor)) {
+      await clearReactionUsed(t.actor, { manual: true });
+      out.push(`${t.name}: reaction available`);
+    } else {
+      await markReactionUsed(t.actor, { manual: true });
+      out.push(`${t.name}: reaction used`);
+    }
+  }
+  ui.notifications.info(`Vizier: ${out.join("; ")}.`);
+}
+
 /** The GM's side: open prompts and the answers coming back */
 const ReactionPrompts = {
   open: new Map(), // prompt id → { id, asks, answers: Map(actorId → reaction name | null), onChange }
@@ -1240,6 +1373,7 @@ const ReactionPrompts = {
     prompt.answers.set(msg.actorId, declared);
     if (declared) {
       reactionUsed.add(msg.actorId);
+      markReactionUsed(combatActor(msg.actorId));
       ui.notifications.info(`${ask.actorName} declares ${declared}!`);
     }
     // Close the same question on any other screen that owns this PC
