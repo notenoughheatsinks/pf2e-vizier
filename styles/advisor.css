@@ -63,3 +63,6 @@
 .pf2e-monster-advisor.ma-reactions-panel .window-content { overflow: hidden; }
 /* The advisor window itself scrolls if a long plan makes it taller than the screen */
 #pf2e-monster-advisor .window-content { max-height: 85vh; overflow-y: auto; }
+.pf2e-monster-advisor .ma-ignore { margin: 2px 0 6px; opacity: 0.85; }
+.pf2e-monster-advisor .ma-ignored { opacity: 0.8; }
+.pf2e-monster-advisor .ma-ignored > label { display: flex; margin: 2px 0; }

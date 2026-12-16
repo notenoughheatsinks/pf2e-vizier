@@ -55,7 +55,7 @@ At a reaction check, each eligible PC's **logged-in owner** gets a pop-up on the
 
 Settings: **Ask players to declare reactions** and **Continue automatically when every player passes** (both on by default). The prompts use the module's own socket, so players need Vizier enabled too, which it is once it's active in the world.
 
-**Party Reactions** (the shield button in the window, or the compendium macro) lists every PC's reactions, their Trigger lines, and what Vizier thinks triggers them. Tick or untick triggers, or set a range, to correct it. Your corrections are saved privately and used from then on. Reactions are read from the sheets locally, so **reaction checks cost no Claude tokens**.
+**Party Reactions** (the shield button in the window, or the compendium macro) lists every PC's reactions, their Trigger lines, and what Vizier thinks triggers them. Tick or untick triggers, or set a range, to correct it. Your corrections are saved privately and used from then on. Each character is folded down to one line (click to open), and the list scrolls. Tick **Ignore this character** for retired or dead PCs whose sheets you keep: they move to an **Ignored characters** group at the bottom and are never checked or prompted. Untick there to bring one back; their corrections are kept. Reactions are read from the sheets locally, so **reaction checks cost no Claude tokens**.
 
 Settings: **Reaction checks** (on by default) and **Announce reaction checks in chat** (on by default). The chat line shows the monster's name only if its nameplate is visible to players.
 

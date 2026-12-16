@@ -146,5 +146,39 @@ await m.reactionsPanel();
 check("saving still works with sections folded (only the change is stored)", JSON.stringify(Object.keys(m.Store.reactionOverrides("k"))) === '["x0"]');
 await m.Store.setReactionOverrides("k", null);
 
+console.log("== Ignoring characters (dead or retired sheets) ==");
+// What the browser would submit for the panel as drawn: ticked boxes and range values
+const formFrom = (html) => {
+  const out = {};
+  for (const [, name] of html.matchAll(/<input type="checkbox" name="([^"]+)" checked/g)) out[name] = true;
+  for (const [, name, value] of html.matchAll(/<input type="number" name="([^"]+)" value="([^"]*)"/g)) out[name] = value;
+  return out;
+};
+answer = "cancel";
+await m.reactionsPanel();
+check("every character has an Ignore box", ["c", "k", "r"].every((id) => panelOpts.content.includes(`name="ignore|${id}"`)));
+await m.Store.setReactionOverrides("r", { re: { cats: ["provoke"], range: 10 } }); // a correction we expect to survive
+answer = "cancel"; await m.reactionsPanel();
+answer = { ...formFrom(panelOpts.content), "ignore|r": true };
+await m.reactionsPanel();
+check("ticking Ignore saves it", JSON.stringify(m.Store.ignoredPCs()) === '["r"]');
+answer = "cancel";
+await m.reactionsPanel();
+check("ignored characters move to one folded group at the bottom", panelOpts.content.includes("Ignored characters") && !panelOpts.content.includes("<b>Merisiel</b> <span"));
+rogue.center.x = 20;
+const drinkAct = m.describeAct({ kind:"ability" }, { system:{ traits:{ value:["manipulate"] }, description:{ value:"" } } }, null);
+check("an ignored character is never checked, even with its token in reach", !names(m.reactionWatchers(demon, drinkAct)).includes("Merisiel"));
+answer = "cancel"; await m.reactionsPanel();
+answer = formFrom(panelOpts.content);
+delete answer["ignore|r"]; // untick Merisiel in the Ignored group
+await m.reactionsPanel();
+check("unticking brings them back", m.Store.ignoredPCs().length === 0 && names(m.reactionWatchers(demon, drinkAct)).includes("Merisiel"));
+check("their earlier corrections were kept while ignored", m.Store.reactionOverrides("r").re?.range === 10);
+answer = "reset";
+await m.Store.setIgnoredPCs(["r"]);
+await m.reactionsPanel();
+check("Reset all to detected keeps the ignore list", JSON.stringify(m.Store.ignoredPCs()) === '["r"]');
+await m.Store.setIgnoredPCs([]); rogue.center.x = 200;
+
 console.log(ok ? "\nALL PASS" : "\nSOME FAILED");
 if (!ok) process.exitCode = 1;

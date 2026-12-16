@@ -245,6 +245,7 @@ const Store = {
     w.combats ??= {};
     w.routines ??= {};
     w.reactions ??= {};
+    w.ignoredPCs ??= [];
     return w;
   },
   read() {
@@ -281,6 +282,8 @@ const Store = {
   setPlan: (combatId, tokenId, round, plan) =>
     Store.update((w) => { const c = Store.combat(w, combatId); c.plans[tokenId] = { round, plan }; c.touched = Date.now(); }),
   routine: (actorId) => (actorId ? Store.read().routines[actorId] ?? null : null),
+  ignoredPCs: () => Store.read().ignoredPCs ?? [],
+  setIgnoredPCs: (ids) => Store.update((w) => { w.ignoredPCs = [...new Set(ids)]; }),
   reactionOverrides: (actorId) => Store.read().reactions[actorId] ?? {},
   setReactionOverrides: (actorId, map) =>
     Store.update((w) => { if (map && Object.keys(map).length) w.reactions[actorId] = map; else delete w.reactions[actorId]; }),
@@ -977,7 +980,8 @@ const championAura = (actor) => actor?.auras?.get?.("champions-aura")?.radius ??
  * @returns {{token, names: string[]}[]}
  */
 function reactionWatchers(monster, act) {
-  const party = relevantOthers(monster, game.combat).filter((t) => isPartySide(t) && !isDown(t.actor));
+  const ignored = new Set(Store.ignoredPCs());
+  const party = relevantOthers(monster, game.combat).filter((t) => isPartySide(t) && !isDown(t.actor) && !ignored.has(t.actor.id));
   const out = [];
   for (const pc of party) {
     if (reactionUsed.has(pc.actor.id)) continue; // already reacted since its last turn
@@ -1083,14 +1087,18 @@ async function reactionsPanel() {
   if (!game.user.isGM) return;
   const actors = game.actors.filter((a) => a.type === "character" && a.hasPlayerOwner);
   if (!actors.length) return ui.notifications.warn("Vizier: no player characters found.");
+  const ignored = new Set(Store.ignoredPCs());
+  const active = actors.filter((a) => !ignored.has(a.id));
+  const benched = actors.filter((a) => ignored.has(a.id));
   let rows = "";
-  for (const a of actors) {
+  for (const a of active) {
     const list = reactionsOf(a);
     const aura = championAura(a);
     // One folded section per character, so a high-level party's list stays manageable
     const edited = list.filter((r) => r.edited).length;
     const summary = `${list.length} reaction${list.length === 1 ? "" : "s"}${edited ? `, ${edited} corrected` : ""}`;
-    rows += `<details class="ma-pc"><summary><b>${esc(a.name)}</b> <span class="ma-hint">${summary}${aura != null ? ` · champion's aura ${aura} ft` : ""}</span></summary>`;
+    rows += `<details class="ma-pc"><summary><b>${esc(a.name)}</b> <span class="ma-hint">${summary}${aura != null ? ` · champion's aura ${aura} ft` : ""}</span></summary>
+      <label class="ma-cat ma-ignore"><input type="checkbox" name="ignore|${a.id}"> Ignore this character (retired, dead, not in this campaign)</label>`;
     if (!list.length) rows += `<p class="ma-hint">No reactions on this sheet.</p>`;
     for (const r of list) {
       const boxes = Object.entries(REACTION_CATEGORIES)
@@ -1103,6 +1111,11 @@ async function reactionsPanel() {
         <div class="ma-cats">${boxes}</div>${range}</div>`;
     }
     rows += `</details>`;
+  }
+  if (benched.length) {
+    rows += `<details class="ma-pc ma-ignored"><summary><b>Ignored characters</b> <span class="ma-hint">${benched.length}: never checked or prompted. Untick to bring one back.</span></summary>`
+      + benched.map((a) => `<label class="ma-cat"><input type="checkbox" name="ignore|${a.id}" checked> ${esc(a.name)}</label>`).join("")
+      + `</details>`;
   }
   const { DialogV2 } = foundry.applications.api;
   const result = await DialogV2.wait({
@@ -1120,8 +1133,11 @@ async function reactionsPanel() {
     rejectClose: false,
   });
   if (!result || result === "cancel") return;
+  if (result !== "reset") await Store.setIgnoredPCs(actors.filter((a) => result[`ignore|${a.id}`]).map((a) => a.id));
   for (const a of actors) {
     if (result === "reset") { await Store.setReactionOverrides(a.id, null); continue; }
+    // Ignored characters' reactions weren't shown, so keep whatever corrections they had
+    if (ignored.has(a.id)) continue;
     const map = {};
     for (const r of reactionsOf(a)) {
       const cats = Object.keys(REACTION_CATEGORIES).filter((c) => result[`${a.id}|${r.id}|${c}`]);
