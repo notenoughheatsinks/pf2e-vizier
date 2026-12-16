@@ -44,7 +44,7 @@ const demon = tok("g", "Demon", gActor, -1, 20);
 globalThis.canvas = { scene:{ id:"s" }, tokens:{ placeables:[champ, kyra, rogue, demon], controlled:[], get:(id)=>[champ,kyra,rogue,demon].find(t=>t.id===id),
   setTargets(ids){ userTarget = ids.length ? this.get(ids[0]) : null; } }, grid:{ measurePath:()=>({ distance:0 }) } };
 
-const src = readFileSync(ADVISOR, "utf8") + "\nexport { detectReaction, triggerText, reactionsOf, reactionWatchers, describeAct, TurnRunner, Store };";
+const src = readFileSync(ADVISOR, "utf8") + "\nexport { detectReaction, triggerText, reactionsOf, reactionWatchers, describeAct, TurnRunner, Store, reactionsPanel };";
 const TMP = join(tmpdir(), "advisor_reactions_test.mjs"); writeFileSync(TMP, src);
 const m = await import(pathToFileURL(TMP).href);
 let ok = true; const check = (label, cond) => { console.log(`${cond ? "PASS" : "FAIL"} ${label}`); ok &&= !!cond; };
@@ -130,6 +130,21 @@ check("unattended run asks the GM and can skip the action", asked === 1 && run4.
 const run5 = new m.TurnRunner(demon, plan, { reactionChecks:true, auto:{ pickTarget:()=>null, confirmReaction: async ()=>true } });
 await run5.run();
 check("…or go ahead", run5.state === "done" && log.length === 1);
+
+console.log("== Party Reactions panel layout ==");
+let panelOpts = null; let answer = "cancel";
+foundry.applications.api.DialogV2 = { wait: async (o) => { panelOpts = o; return answer; } };
+// A level-14 sheet: lots of reactions
+kyra.actor.items = Array.from({ length: 12 }, (_, i) => react(`x${i}`, `Reaction ${i}`, NIMBLE_DODGE));
+await m.reactionsPanel();
+check("the list sits in its own scroll area (buttons stay visible)", panelOpts.content.includes('class="ma-scroll"') && panelOpts.position.height === "auto");
+check("one folded section per character, closed by default", (panelOpts.content.match(/<details class="ma-pc">/g) ?? []).length === 3 && !panelOpts.content.includes("<details class=\"ma-pc\" open"));
+check("each section's header shows its reaction count", panelOpts.content.includes("12 reactions"));
+answer = Object.fromEntries(kyra.actor.items.map((r) => [`k|${r.id}|attacked`, true]));
+answer[`k|x0|attacked`] = false;
+await m.reactionsPanel();
+check("saving still works with sections folded (only the change is stored)", JSON.stringify(Object.keys(m.Store.reactionOverrides("k"))) === '["x0"]');
+await m.Store.setReactionOverrides("k", null);
 
 console.log(ok ? "\nALL PASS" : "\nSOME FAILED");
 if (!ok) process.exitCode = 1;

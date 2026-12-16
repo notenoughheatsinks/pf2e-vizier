@@ -1087,7 +1087,10 @@ async function reactionsPanel() {
   for (const a of actors) {
     const list = reactionsOf(a);
     const aura = championAura(a);
-    rows += `<fieldset><legend>${esc(a.name)}${aura != null ? ` <small>(champion's aura ${aura} ft)</small>` : ""}</legend>`;
+    // One folded section per character, so a high-level party's list stays manageable
+    const edited = list.filter((r) => r.edited).length;
+    const summary = `${list.length} reaction${list.length === 1 ? "" : "s"}${edited ? `, ${edited} corrected` : ""}`;
+    rows += `<details class="ma-pc"><summary><b>${esc(a.name)}</b> <span class="ma-hint">${summary}${aura != null ? ` · champion's aura ${aura} ft` : ""}</span></summary>`;
     if (!list.length) rows += `<p class="ma-hint">No reactions on this sheet.</p>`;
     for (const r of list) {
       const boxes = Object.entries(REACTION_CATEGORIES)
@@ -1099,14 +1102,16 @@ async function reactionsPanel() {
         <div class="ma-hint">Trigger: ${esc(r.trigger || "(none found)")}</div>
         <div class="ma-cats">${boxes}</div>${range}</div>`;
     }
-    rows += `</fieldset>`;
+    rows += `</details>`;
   }
   const { DialogV2 } = foundry.applications.api;
   const result = await DialogV2.wait({
     window: { title: "Vizier: Party Reactions", resizable: true },
-    position: { width: 620, height: 640 },
-    classes: ["pf2e-monster-advisor"],
-    content: `<p class="ma-hint">Vizier stops before any action that matches a ticked trigger. Untick everything for a reaction to ignore it. Saved privately in your browser.</p>${rows}`,
+    position: { width: 640, height: "auto" },
+    classes: ["pf2e-monster-advisor", "ma-reactions-panel"],
+    // The list scrolls on its own, so the Save/Cancel buttons stay in view
+    content: `<p class="ma-hint">Vizier stops before any action that matches a ticked trigger. Untick everything for a reaction to ignore it. Click a character to open their list. Saved privately in your browser.</p>
+      <div class="ma-scroll">${rows}</div>`,
     buttons: [
       { action: "save", label: "Save", default: true, callback: (ev, btn) => formData(btn.form) },
       { action: "reset", label: "Reset all to detected" },
