@@ -2,6 +2,8 @@
 // Foundry VTT v13–v14, PF2e system 7+.
 
 const MODULE_ID = "pf2e-vizier";
+/** Marks Vizier's own chat messages, so they're never sent back to Claude as "recent events" */
+const VIZIER_FLAG = { [MODULE_ID]: { vizier: true } };
 const API_URL = "https://api.anthropic.com/v1/messages";
 
 const MODELS = {
@@ -256,6 +258,10 @@ Hooks.on("updateCombat", async (combat, changed) => {
   if (startingId) reactionUsed.delete(startingId);
   await clearReactionUsed(combat.combatant?.actor ?? (startingId ? game.actors?.get?.(startingId) : null));
 
+  // A run from a turn that's over must not carry on (e.g. players passing after the tracker moved)
+  const now = combatTurnKey(combat);
+  for (const run of [...activeRunners]) if (run.turnAt !== now) run.abort();
+
   // 1. Record the board as the previous creature's turn ends (forward moves only)
   const prev = combat.previous;
   const movedForward =
@@ -277,9 +283,19 @@ Hooks.on("updateCombat", async (combat, changed) => {
 /* ------------------------------------------------------------------ */
 
 const Store = {
+  // One parsed copy, read many times a step and refreshed on every write. Treat what the
+  // getters return as read-only; changes go through update().
+  _cache: null,
+  _current() {
+    if (!this._cache) {
+      const raw = game.settings.get(MODULE_ID, "store");
+      this._cache = foundry.utils.deepClone(raw && typeof raw === "object" ? raw : {});
+    }
+    return this._cache;
+  },
+  /** A private copy to change */
   _all() {
-    const raw = game.settings.get(MODULE_ID, "store");
-    return foundry.utils.deepClone(raw && typeof raw === "object" ? raw : {});
+    return foundry.utils.deepClone(this._current());
   },
   _world(all) {
     const w = (all[game.world.id] ??= {});
@@ -291,7 +307,7 @@ const Store = {
     return w;
   },
   read() {
-    return this._world(this._all());
+    return this._world(this._current());
   },
   combat(w, id) {
     const c = (w.combats[id] ??= {});
@@ -311,6 +327,7 @@ const Store = {
       .map(([id]) => id);
     for (const id of stale) delete w.combats[id];
     await game.settings.set(MODULE_ID, "store", all);
+    this._cache = all;
   },
 
   orders: (actorId) => Store.read().orders[actorId] ?? "",
@@ -327,8 +344,15 @@ const Store = {
   ignoredPCs: () => Store.read().ignoredPCs ?? [],
   setIgnoredPCs: (ids) => Store.update((w) => { w.ignoredPCs = [...new Set(ids)]; }),
   reactionOverrides: (actorId) => Store.read().reactions[actorId] ?? {},
-  setReactionOverrides: (actorId, map) =>
-    Store.update((w) => { if (map && Object.keys(map).length) w.reactions[actorId] = map; else delete w.reactions[actorId]; }),
+  setReactionOverrides: (actorId, map) => Store.setManyReactionOverrides([[actorId, map]]),
+  /** Several characters' corrections in one write: [[actorId, map or null], ...] */
+  setManyReactionOverrides: (entries) =>
+    Store.update((w) => {
+      for (const [actorId, map] of entries) {
+        if (map && Object.keys(map).length) w.reactions[actorId] = map;
+        else delete w.reactions[actorId];
+      }
+    }),
   setRoutine: (actorId, cfg) => Store.update((w) => { if (cfg) w.routines[actorId] = cfg; else delete w.routines[actorId]; }),
   setRecord: (combatId, tokenId, record) =>
     Store.update((w) => { const c = Store.combat(w, combatId); c.records[tokenId] = record; c.touched = Date.now(); }),
@@ -471,6 +495,12 @@ function irwOf(a) {
   };
 }
 
+/** A Strike by its item id (older plans and routines saved its slug instead) */
+function findStrike(a, ref) {
+  const strikes = (a.system.actions ?? []).filter((s) => s?.type === "strike");
+  return strikes.find((s) => s.item?.id && s.item.id === ref) ?? strikes.find((s) => s.slug === ref) ?? null;
+}
+
 function strikesOf(a) {
   return (a.system.actions ?? [])
     .filter((s) => s?.type === "strike" && s.variants?.length && s.canAttack !== false)
@@ -482,7 +512,7 @@ function strikesOf(a) {
       const traits = [...new Set((s.traits ?? []).map((t) => t?.name ?? t).filter((t) => t && t !== "attack"))];
       const effects = (s.additionalEffects ?? []).map((e) => e.label ?? e.tag).filter(Boolean);
       return {
-        _ref: s.slug,
+        _ref: s.item?.id ?? s.slug, // the item, so two Strikes with the same name stay apart
         name: s.label,
         attack: signed(s.totalModifier),
         damage: dmg || undefined,
@@ -654,10 +684,19 @@ function diffSnapshots(prev, now, { exactEnemyHp }) {
 function recentChat(combat = game.combat) {
   const since = combat?._stats?.createdTime ?? 0;
   const sceneId = canvas.scene?.id;
-  return game.messages.contents
-    .filter((m) => !m.whisper?.length && !m.blind && (m.timestamp ?? 0) >= since)
-    .filter((m) => !m.speaker?.scene || m.speaker.scene === sceneId)
-    .slice(-12)
+  // Walk back from the newest message and stop at 12 (a long campaign's log has thousands)
+  const all = game.messages.contents;
+  const picked = [];
+  for (let i = all.length - 1; i >= 0 && picked.length < 12; i--) {
+    const m = all[i];
+    if ((m.timestamp ?? 0) < since) break;
+    if (m.whisper?.length || m.blind) continue;
+    if (m.speaker?.scene && m.speaker.scene !== sceneId) continue;
+    if (m.flags?.[MODULE_ID]?.vizier) continue; // Vizier's own announcements and narration
+    picked.push(m);
+  }
+  return picked
+    .reverse()
     .map((m) => {
       const who = m.speaker?.alias ?? m.author?.name ?? "";
       const flags = m.flags?.pf2e ?? {};
@@ -787,20 +826,20 @@ function assignIds(me, refs) {
   const tag = (list, prefix) =>
     (list ?? []).forEach((entry, i) => {
       const id = `${prefix}${i + 1}`;
-      refs[id] = entry._ref;
-      delete entry._ref;
-      Object.assign(entry, { id, ...entry });
+      const { _ref, ...rest } = entry;
+      refs[id] = _ref;
+      list[i] = { id, ...rest };
     });
   tag(me.strikes, "S");
   tag(me.actions, "A");
   let n = 0;
   for (const entry of me.spellcasting ?? []) {
-    for (const sp of entry.spells ?? []) {
+    (entry.spells ?? []).forEach((sp, i) => {
       const id = `P${++n}`;
-      refs[id] = sp._ref;
-      delete sp._ref;
-      Object.assign(sp, { id, ...sp });
-    }
+      const { _ref, ...rest } = sp;
+      refs[id] = _ref;
+      entry.spells[i] = { id, ...rest };
+    });
   }
 }
 
@@ -811,15 +850,19 @@ function validatePlan(raw, refs = {}) {
   const steps = (Array.isArray(raw.steps) ? raw.steps : [])
     .slice(0, 6)
     .map((s) => {
-      let kind = STEP_KINDS.includes(s?.kind) ? s.kind : "other";
+      const rawKind = str(s?.kind, 20).toLowerCase();
+      let kind = STEP_KINDS.includes(rawKind) ? rawKind : "other";
       let ref = str(s?.ref, 40);
-      // Anything that doesn't point at something real becomes a step the GM runs by hand
+      // Claude sometimes writes "Trip" or "s1": match ids and slugs whatever the case
       const prefix = { strike: "S", ability: "A", spell: "P" }[kind];
+      if (prefix) ref = ref.toUpperCase();
+      else if (kind === "basic" || kind === "move") ref = ref.toLowerCase().replace(/\s+/g, "-");
+      // Anything that doesn't point at something real becomes a step the GM runs by hand
       if (prefix && !(ref.startsWith(prefix) && ref in refs)) kind = "other";
       if (kind === "basic" && !(ref in BASIC_ACTIONS)) kind = "other";
       if (kind === "move" && !MOVES.includes(ref)) ref = "stride";
       if (kind === "other") ref = "";
-      const targetId = str(s?.target_id, 10);
+      const targetId = str(s?.target_id, 10).toUpperCase();
       return {
         actions: Math.max(0, Math.min(3, Math.trunc(Number(s?.actions)) || 0)),
         kind,
@@ -853,12 +896,17 @@ const planCost = (plan) => (plan?.steps ?? []).reduce((n, s) => n + (Number(s.ac
 // Remember which models do, for this session, and ask them with tool_choice "auto".
 const forcedToolRejected = new Set();
 
+const REQUEST_TIMEOUT_MS = 120000;
+// Overloaded, rate-limited or a passing server error: worth one more try
+const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504, 529]);
+
 async function askClaude(content, refs) {
   const key = game.settings.get(MODULE_ID, "apiKey");
   const model = game.settings.get(MODULE_ID, "model");
-  const send = (forced) =>
+  const send = (forced, signal) =>
     fetch(API_URL, {
       method: "POST",
+      signal,
       headers: {
         "x-api-key": key,
         "anthropic-version": "2023-06-01",
@@ -878,15 +926,41 @@ async function askClaude(content, refs) {
   const errorText = async (res) => {
     try { return (await res.json()).error?.message ?? ""; } catch (e) { return ""; }
   };
+  // One request, with a time limit and one retry for errors that usually pass
+  const post = async (forced) => {
+    for (let attempt = 0; ; attempt++) {
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS) : null;
+      let res;
+      try {
+        res = await send(forced, ctrl?.signal);
+      } catch (err) {
+        if (err?.name === "AbortError") {
+          throw new Error(`Claude didn't answer within ${REQUEST_TIMEOUT_MS / 1000} seconds. Ask again, or switch to Haiku in settings.`);
+        }
+        if (attempt === 0) { await sleep(2000); continue; } // a dropped connection
+        throw new Error(`Couldn't reach Claude: ${err?.message ?? err}`);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (attempt === 0 && RETRY_STATUSES.has(res.status)) {
+        const header = res.headers?.get?.("retry-after");
+        const after = header == null ? NaN : Number(header);
+        await sleep((Number.isFinite(after) && after >= 0 ? Math.min(after, 10) : 2) * 1000);
+        continue;
+      }
+      return res;
+    }
+  };
 
   let forced = !forcedToolRejected.has(model);
-  let res = await send(forced);
+  let res = await post(forced);
   if (!res.ok && forced && res.status === 400) {
     const msg = await errorText(res);
     if (!/tool_choice/i.test(msg)) throw new Error(`Claude API error 400: ${msg}`);
     forcedToolRejected.add(model);
     forced = false;
-    res = await send(false);
+    res = await post(false);
   }
   if (!res.ok) throw new Error(`Claude API error ${res.status}: ${await errorText(res)}`);
 
@@ -1023,7 +1097,10 @@ const championAura = (actor) => actor?.auras?.get?.("champions-aura")?.radius ??
  */
 function reactionWatchers(monster, act) {
   const ignored = new Set(Store.ignoredPCs());
-  const party = relevantOthers(monster, game.combat).filter((t) => isPartySide(t) && !isDown(t.actor) && !ignored.has(t.actor.id));
+  const standing = relevantOthers(monster, game.combat).filter((t) => isPartySide(t) && !isDown(t.actor));
+  const party = standing.filter((t) => !ignored.has(t.actor.id));
+  // Who an area effect could hit (an ignored PC's token can still be hit)
+  const inArea = act.area ? standing.filter((t) => dist(monster, t) <= 30) : [];
   const out = [];
   for (const pc of party) {
     if (reactionSpent(pc.actor)) continue; // already reacted since its last turn
@@ -1049,7 +1126,7 @@ function reactionWatchers(monster, act) {
       // Reactions to an ally being attacked or damaged
       if (!ok && has("ally") && act.mayDamage) {
         const allies = act.target && act.target !== pc ? [act.target]
-          : act.area ? relevantOthers(monster, game.combat).filter((t) => t !== pc && isPartySide(t) && !isDown(t.actor) && dist(monster, t) <= 30)
+          : act.area ? inArea.filter((t) => t !== pc)
           : [];
         const radius = r.aura ? championAura(pc.actor) : r.range ?? 30;
         if (radius != null && allies.some((al) => dist(pc, al) <= radius) && (!r.both || toMonster <= radius)) {
@@ -1071,6 +1148,9 @@ function reactionWatchers(monster, act) {
   }
   return out;
 }
+
+/** "Kyra: Nimble Dodge; Seelah: Retributive Strike" */
+const watchersText = (hits) => hits.map((h) => `${h.token.name}: ${h.names.join(", ")}`).join("; ");
 
 /** What a step does, in the terms reaction triggers use */
 function describeAct(step, item, target) {
@@ -1112,15 +1192,12 @@ function describeAct(step, item, target) {
 
 /** Public chat prompt so players know they can react */
 async function announceReactionCheck(monster, act, hits) {
-  const D = CONST.TOKEN_DISPLAY_MODES ?? {};
-  const visible = [D.HOVER, D.ALWAYS].includes(monster.document.displayName);
-  const who = visible ? monster.name : "An enemy";
-  const verb = act.spell ? "cast a spell" : act.attack || act.targeted ? "act against" : act.provoke ? "move or act" : "act";
-  const against = (act.attack || act.targeted) && act.target ? ` ${act.target.name}` : "";
   const lines = hits.map((h) => `${esc(h.token.name)}: ${esc(h.names.join(", "))}`).join("<br>");
   await ChatMessage.create({
     speaker: { alias: game.user.name, scene: null, actor: null, token: null },
-    content: `<p><b>Reaction check:</b> ${esc(who)} is about to ${esc(verb)}${esc(against)}.</p><p>${lines}</p>`,
+    flags: VIZIER_FLAG,
+    // Same wording as the players' pop-ups
+    content: `<p><b>Reaction check:</b> ${esc(promptText(monster, act))}</p><p>${lines}</p>`,
   });
 }
 
@@ -1206,8 +1283,9 @@ async function reactionsPanel() {
     rejectClose: false,
   });
   if (!result || result === "cancel") return;
+  const changes = [];
   for (const a of actors) {
-    if (result === "reset") { await Store.setReactionOverrides(a.id, null); continue; }
+    if (result === "reset") { changes.push([a.id, null]); continue; }
     // Ignored characters' reactions weren't shown, so keep whatever corrections they had
     if (ignored.has(a.id)) continue;
     const map = {};
@@ -1218,8 +1296,9 @@ async function reactionsPanel() {
       const same = cats.length === r.auto.cats.length && cats.every((c) => r.auto.cats.includes(c)) && range === r.auto.range;
       if (!same) map[r.id] = { cats, range };
     }
-    await Store.setReactionOverrides(a.id, map);
+    changes.push([a.id, map]);
   }
+  await Store.setManyReactionOverrides(changes);
   ui.notifications.info(result === "reset" ? "Vizier: reaction triggers reset to detected." : "Vizier: reaction triggers saved.");
 }
 
@@ -1228,6 +1307,11 @@ async function reactionsPanel() {
 /* ------------------------------------------------------------------ */
 
 const SOCKET = `module.${MODULE_ID}`;
+
+/** Which turn of which encounter it is, so a run can tell when its turn is over */
+const combatTurnKey = (combat) => (combat ? `${combat.id}|${combat.round}|${combat.turn}` : "none");
+/** Runs that have started and not finished (running, or waiting on the GM or players) */
+const activeRunners = new Set();
 
 /** PCs who've used their reaction since their last turn started (actor ids) */
 const reactionUsed = new Set();
@@ -1473,6 +1557,16 @@ async function answerPrompt(id, ask, result) {
   game.socket.emit(SOCKET, { type: "answer", id, actorId: ask.actorId, userId: game.user.id, declared });
 }
 
+/** Settings every run uses, for Approve & run and Mob Routine alike */
+const runnerSettings = () => ({
+  autoDamage: game.settings.get(MODULE_ID, "autoDamage"),
+  delayMs: actionDelayMs(),
+  reactionChecks: game.settings.get(MODULE_ID, "reactionChecks"),
+  announceReactions: game.settings.get(MODULE_ID, "announceReactions"),
+  promptPlayers: game.settings.get(MODULE_ID, "promptPlayers"),
+  autoContinueOnPass: game.settings.get(MODULE_ID, "autoContinueOnPass"),
+});
+
 /**
  * Runs a plan's steps in order, rolling what it can and pausing for anything the GM
  * must do by hand (movement, a fresh target, actions it can't automate).
@@ -1503,6 +1597,28 @@ class TurnRunner {
     this.onUpdate = () => {};
     this.tally = { crit: 0, hit: 0, miss: 0, critMiss: 0 };
     this.state = "ready"; // ready | running | waiting | done | stopped
+    this.turnAt = combatTurnKey(game.combat);
+    this.aborted = false;
+  }
+
+  /** The turn moved on: stop now, or as soon as the step in progress finishes */
+  abort() {
+    if (this.state === "done" || this.state === "stopped") return;
+    this.aborted = true;
+    const step = this.current;
+    if (step?.autoResolve) return step.autoResolve(false); // the run loop halts when it wakes
+    if (this.state !== "running") this.#halt();
+  }
+
+  #halt() {
+    const step = this.current;
+    ReactionPrompts.close(step?.prompt);
+    if (step && (step.status === "pending" || step.status === "waiting")) step.result = "Stopped: the turn moved on.";
+    for (const s of this.steps.slice(this.index)) if (s.status === "pending" || s.status === "waiting") s.status = "skipped";
+    aimAt(null);
+    this.state = "stopped";
+    activeRunners.delete(this);
+    this.onUpdate();
   }
 
   get actor() {
@@ -1517,9 +1633,11 @@ class TurnRunner {
     this.onUpdate = onUpdate;
     if (this.state === "running" || this.state === "done" || this.state === "stopped") return;
     this.state = "running";
+    activeRunners.add(this);
     onUpdate();
     let acted = false;
     while (this.index < this.steps.length) {
+      if (this.aborted) return this.#halt();
       const step = this.steps[this.index];
       // Pause between actions (not before the first, and not on a retry of the same step)
       if (acted && this.delayMs && !step.retrying) await sleep(this.delayMs);
@@ -1545,6 +1663,7 @@ class TurnRunner {
           };
           Promise.resolve(asked?.result ?? asked).then((value) => step.autoResolve?.(!!value));
         });
+        if (this.aborted) return this.#halt();
         ReactionPrompts.close(step.prompt);
         if (go) {
           step.reactionCleared = true;
@@ -1585,6 +1704,7 @@ class TurnRunner {
     }
     aimAt(null);
     this.state = "done";
+    activeRunners.delete(this);
     onUpdate();
   }
 
@@ -1612,6 +1732,7 @@ class TurnRunner {
       step.status = "pending"; // e.g. the GM moved it into reach; try the same step again
       step.retrying = true;
     } else {
+      ReactionPrompts.close(step.prompt); // e.g. players still deciding about a move
       step.status = "done";
       step.result ||= "Done by hand.";
       this.index++;
@@ -1637,6 +1758,7 @@ class TurnRunner {
     for (const s of this.steps.slice(this.index)) if (s.status === "pending" || s.status === "waiting") s.status = "skipped";
     aimAt(null);
     this.state = "stopped";
+    activeRunners.delete(this);
     onUpdate();
   }
 
@@ -1669,7 +1791,7 @@ class TurnRunner {
       step.reactionAnnounced = true;
       await announceReactionCheck(this.token, act, hits);
     }
-    const who = hits.map((h) => `${h.token.name}: ${h.names.join(", ")}`).join("; ");
+    const who = watchersText(hits);
     if (this.promptPlayers && !step.prompt) {
       step.prompt = ReactionPrompts.start(this.token, act, hits, (prompt) => this.#onPromptChange(step, prompt));
     }
@@ -1679,8 +1801,13 @@ class TurnRunner {
 
   /** A player answered: show it, and carry on by itself if everyone passed */
   #onPromptChange(step, prompt) {
-    if (this.current !== step || step.status !== "waiting") return;
+    if (this.aborted || this.current !== step || step.status !== "waiting") return;
     const { text, declared, allAnswered } = promptStatus(prompt);
+    if (step.waitFor !== "reaction") {
+      // A move: the GM moves the token by hand either way, so just show the answers
+      step.result = `${step.baseResult} ${declared ? "Reaction declared" : "Reaction check"}: ${text}.${declared ? " Resolve it during the move." : ""}`;
+      return this.onUpdate();
+    }
     step.result = declared
       ? `Reaction declared. ${text}. Resolve it, then press Continue (or Skip if it stops the action).`
       : `Reaction check: ${text}.${allAnswered ? "" : " Waiting on players…"}`;
@@ -1724,8 +1851,7 @@ class TurnRunner {
     aimAt(null);
     switch (step.kind) {
       case "strike": {
-        const slug = refs[step.ref];
-        const strike = (a.system.actions ?? []).find((s) => s?.type === "strike" && s.slug === slug);
+        const strike = findStrike(a, refs[step.ref]);
         if (!strike?.variants?.length) return this.#wait(`Couldn't find that Strike on ${a.name}. Do it by hand, then Continue.`);
         const { token: target, wait } = this.#resolveTarget(step);
         if (wait) return wait;
@@ -1736,8 +1862,8 @@ class TurnRunner {
         if (gate) return gate;
         const mapIndex = Math.min(this.attacks, strike.variants.length - 1);
         const roll = await strike.variants[mapIndex].roll({ target, event: noDialog("check") });
-        this.attacks++;
         if (!roll) return { status: "failed", result: "The roll didn't happen (cancelled, or the target is out of range)." };
+        this.attacks++; // only attacks that were rolled count toward the penalty
         const dos = roll.degreeOfSuccess;
         const tallyKey = ["critMiss", "miss", "hit", "crit"][dos];
         if (tallyKey) this.tally[tallyKey]++;
@@ -1755,11 +1881,12 @@ class TurnRunner {
       case "ability": {
         const item = a.items.get(refs[step.ref]);
         if (!item) return this.#wait(`Couldn't find that ability on ${a.name}. Do it by hand, then Continue.`);
-        aimAt(this.#plannedTarget(step));
-        const gate = await this.#reactionGate(step, item, this.#plannedTarget(step));
-        if (gate) return gate;
         const freq = item.system.frequency;
         if (freq && (freq.value ?? freq.max ?? 0) <= 0) return { status: "failed", result: `${item.name} has no uses left.` };
+        const planned = this.#plannedTarget(step);
+        aimAt(planned);
+        const gate = await this.#reactionGate(step, item, planned);
+        if (gate) return gate;
         // PF2e's own "use" path: spends a frequency use and posts the card, with an Apply
         // button when the ability has a self-effect
         const use = game.pf2e?.rollItemMacro;
@@ -1776,8 +1903,9 @@ class TurnRunner {
         if (!spell || typeof entry?.cast !== "function") {
           return this.#wait(`Couldn't cast that spell automatically. Cast it by hand, then Continue.`);
         }
-        aimAt(this.#plannedTarget(step));
-        const gate = await this.#reactionGate(step, spell, this.#plannedTarget(step));
+        const planned = this.#plannedTarget(step);
+        aimAt(planned);
+        const gate = await this.#reactionGate(step, spell, planned);
         if (gate) return gate;
         // PF2e posts no card when there's no slot or use left, so watch for one
         const before = game.messages.size ?? game.messages.contents?.length ?? 0;
@@ -1836,14 +1964,19 @@ class TurnRunner {
       }
 
       case "move": {
-        // Movement is by hand anyway; just warn who can react to it
-        const hits = this.reactionChecks ? reactionWatchers(this.token, describeAct(step, null, null)) : [];
-        if (hits.length && this.announceReactions && !step.reactionAnnounced) {
+        // Movement is by hand anyway: warn who can react, and ask their players
+        const act = describeAct(step, null, null);
+        const hits = this.reactionChecks ? reactionWatchers(this.token, act) : [];
+        step.baseResult = `Move the token${step.target ? ` (${step.target})` : ""}, then press Continue.`;
+        if (!hits.length) return this.#wait(step.baseResult);
+        if (this.announceReactions && !step.reactionAnnounced) {
           step.reactionAnnounced = true;
-          await announceReactionCheck(this.token, describeAct(step, null, null), hits);
+          await announceReactionCheck(this.token, act, hits);
         }
-        const warn = hits.length ? ` Reaction check: ${hits.map((h) => `${h.token.name}: ${h.names.join(", ")}`).join("; ")}.` : "";
-        return this.#wait(`Move the token${step.target ? ` (${step.target})` : ""}, then press Continue.${warn}`);
+        if (this.promptPlayers && !step.prompt) {
+          step.prompt = ReactionPrompts.start(this.token, act, hits, (prompt) => this.#onPromptChange(step, prompt));
+        }
+        return this.#wait(`${step.baseResult} Reaction check: ${watchersText(hits)}.${step.prompt ? " Players are being asked." : ""}`);
       }
 
       default:
@@ -1879,7 +2012,7 @@ function routineChoices(a) {
   const out = [];
   for (const s of a.system.actions ?? []) {
     if (s?.type !== "strike" || !s.variants?.length) continue;
-    out.push({ key: `strike:${s.slug}`, name: `Strike: ${s.label}`, cost: 1 });
+    out.push({ key: `strike:${s.item?.id ?? s.slug}`, name: `Strike: ${s.label}`, cost: 1 });
   }
   for (const i of a.itemTypes?.action ?? []) {
     const type = i.system.actionType?.value;
@@ -1894,19 +2027,26 @@ function routineChoices(a) {
 }
 
 /** A saved routine step, checked against the creature as it is now (null if it no longer exists) */
-function resolveRoutineStep(a, key) {
-  const [kind, ref] = String(key).split(/:(.*)/s);
-  const choice = routineChoices(a).find((c) => c.key === key);
+function resolveRoutineStep(a, key, choices = routineChoices(a)) {
+  let [kind, ref] = String(key).split(/:(.*)/s);
+  let choice = choices.find((c) => c.key === key);
+  // Routines saved before 0.6.1 name Strikes by slug
+  if (!choice && kind === "strike") {
+    const strike = findStrike(a, ref);
+    if (strike) choice = choices.find((c) => c.key === `strike:${strike.item?.id ?? strike.slug}`);
+  }
   if (!choice) return null;
+  ref = choice.key.split(/:(.*)/s)[1];
   const needsTarget = kind === "strike" || (kind === "basic" && !!BASIC_ACTIONS[ref]?.target);
-  return { key, kind, ref, cost: choice.cost, label: choice.name, needsTarget };
+  return { key: choice.key, kind, ref, cost: choice.cost, label: choice.name, needsTarget };
 }
 
 /** Turn a saved routine into a plan the TurnRunner can execute */
 function buildRoutinePlan(token, cfg, actions, target) {
   const a = token.actor;
   const refs = target ? { T: target.id } : {};
-  const resolved = (cfg.steps ?? []).map((st) => resolveRoutineStep(a, st.key)).filter(Boolean);
+  const choices = routineChoices(a);
+  const resolved = (cfg.steps ?? []).map((st) => resolveRoutineStep(a, st.key, choices)).filter(Boolean);
   const steps = [];
   const usedFree = new Set();
   let budget = actions;
@@ -1983,7 +2123,9 @@ async function mobSetup(token) {
   const stepOptions = [["", "— nothing —"], ...choices.map((c) => [c.key, `${c.name} [${c.cost}]`])];
   let rows = "";
   for (let n = 0; n < 4; n++) {
-    rows += `<div class="form-group"><label>Step ${n + 1}</label>${selectHTML(`step${n}`, stepOptions, saved.steps?.[n]?.key ?? "")}</div>`;
+    const savedKey = saved.steps?.[n]?.key;
+    const current = savedKey ? resolveRoutineStep(token.actor, savedKey, choices)?.key ?? "" : "";
+    rows += `<div class="form-group"><label>Step ${n + 1}</label>${selectHTML(`step${n}`, stepOptions, current)}</div>`;
   }
   const content = `
     <p>Steps run in order until the turn's actions are spent. Action costs are in [brackets]. The attack penalty applies automatically.</p>
@@ -2078,30 +2220,34 @@ async function mobRun(actions = null, { endTurn = false } = {}) {
   }
 
   const summary = [];
-  const autoDamage = game.settings.get(MODULE_ID, "autoDamage");
   let actedYet = false;
-  for (const [id, g] of groups) {
+  let turnOver = false; // the tracker moved on mid-run: stop here
+  groupLoop: for (const [id, g] of groups) {
     const { actions: n, mode } = settings[id];
     if (!n) continue;
     const tally = { crit: 0, hit: 0, miss: 0, critMiss: 0 };
     const skipped = [];
     for (const t of g.tokens) {
+      if (turnOver) break;
       if (isDown(t.actor)) continue;
+      // Each copy is capped at its own actions: one may be slowed or stunned and the next not
+      const budget = actionBudget(t.actor);
+      const mine = Math.min(n, budget.actions);
+      if (!mine) {
+        skipped.push(`${t.name}: can't act (${budget.note || "no actions"}).`);
+        continue;
+      }
+      if (mine < n) skipped.push(`${t.name}: ${budget.note} Ran ${mine} of ${n} action(s).`);
       const target = mobPickTarget(t, mode, { groupId: id });
-      const plan = buildRoutinePlan(t, g.cfg, n, target);
+      const plan = buildRoutinePlan(t, g.cfg, mine, target);
       if (!plan.steps.length) {
-        skipped.push(`${t.name}: nothing in its routine fits ${n} action(s).`);
+        skipped.push(`${t.name}: nothing in its routine fits ${mine} action(s).`);
         continue;
       }
       if (actedYet) await sleep(actionDelayMs()); // pause between creatures, too
       actedYet = true;
       const runner = new TurnRunner(t, plan, {
-        autoDamage,
-        delayMs: actionDelayMs(),
-        reactionChecks: game.settings.get(MODULE_ID, "reactionChecks"),
-        announceReactions: game.settings.get(MODULE_ID, "announceReactions"),
-        promptPlayers: game.settings.get(MODULE_ID, "promptPlayers"),
-        autoContinueOnPass: game.settings.get(MODULE_ID, "autoContinueOnPass"),
+        ...runnerSettings(),
         auto: {
           pickTarget: (step, { inReach }) => mobPickTarget(t, mode === "focus" ? "nearest" : mode, { inReach, groupId: id }),
           // A mob turn has no window, so reaction checks ask in a small dialog
@@ -2130,6 +2276,7 @@ async function mobRun(actions = null, { endTurn = false } = {}) {
       await runner.run();
       for (const k of Object.keys(tally)) tally[k] += runner.tally[k];
       for (const st of runner.steps) if (st.status === "skipped" || st.status === "failed") skipped.push(`${t.name}, ${st.what}: ${st.result}`);
+      if (runner.aborted) turnOver = true;
     }
     const parts = [];
     if (tally.crit) parts.push(`${tally.crit} crit`);
@@ -2137,6 +2284,7 @@ async function mobRun(actions = null, { endTurn = false } = {}) {
     if (tally.miss) parts.push(`${tally.miss} miss`);
     if (tally.critMiss) parts.push(`${tally.critMiss} crit miss`);
     summary.push({ name: `${g.base.name}${g.tokens.length > 1 ? ` ×${g.tokens.length}` : ""}`, n, parts, skipped });
+    if (turnOver) break groupLoop;
   }
 
   // Recap for you when several acted or anything was skipped
@@ -2145,10 +2293,10 @@ async function mobRun(actions = null, { endTurn = false } = {}) {
       .map((s) => `<p><b>${esc(s.name)}</b> (${s.n} actions): ${esc(s.parts.join(", ") || "no attack rolls")}</p>`
         + (s.skipped.length ? `<ul>${s.skipped.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""))
       .join("");
-    await ChatMessage.create({ speaker: { alias: "Mob Routine" }, content: `<h3>Mob turn</h3>${html}`, whisper: [game.user.id] });
+    await ChatMessage.create({ speaker: { alias: "Mob Routine" }, flags: VIZIER_FLAG, content: `<h3>Mob turn</h3>${html}`, whisper: [game.user.id] });
   }
 
-  if (endTurn && current && mob.includes(current)) await game.combat.nextTurn();
+  if (endTurn && !turnOver && current && mob.includes(current)) await game.combat.nextTurn();
 }
 
 /* ------------------------------------------------------------------ */
@@ -2186,6 +2334,10 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
   results = new Map();
   /** Plan runners by turn key; each runner keeps its own creature, whatever the window shows */
   runs = new Map();
+  /** Orders and notes typed but not yet saved (they save when the box loses focus) */
+  drafts = {};
+  /** Whether the GM opened or closed "Orders and notes" */
+  notesOpen = null;
 
   static async open(token, { fromTurn = false } = {}) {
     if (!game.user.isGM) return;
@@ -2217,6 +2369,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     this.token = token;
     this.combatId = combat?.id ?? null;
     this.turnNote = "";
+    this.drafts = {}; // orders and notes belong to the creature and fight just left
     this.budget = actionBudget(token.actor);
     this.actionCount = this.budget.actions;
     this.snapshot = takeSnapshot(token, combat);
@@ -2262,8 +2415,8 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     const a = t?.actor;
     if (!a) return `<p>No creature selected.</p>`;
     const base = baseActor(t);
-    const orders = Store.orders(base?.id);
-    const fightNotes = Store.notes(this.combatId);
+    const orders = this.drafts.orders ?? Store.orders(base?.id);
+    const fightNotes = this.drafts.fightNotes ?? Store.notes(this.combatId);
     const { value, max } = hpOf(a);
     const conds = conditionsOf(a);
     const loading = this.pending.has(this.turnKey);
@@ -2311,7 +2464,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
       ${changes}
       <div class="ma-row"><label>Actions this turn</label><select name="actionCount">${actionOpts}</select>
         ${this.budget?.note ? `<span class="ma-hint">${esc(this.budget.note)}</span>` : ""}</div>
-      <details class="ma-notes" ${orders || fightNotes ? "open" : ""}>
+      <details class="ma-notes" ${(this.notesOpen ?? !!(orders || fightNotes)) ? "open" : ""}>
         <summary>Orders and notes <small>(private to you)</small></summary>
         <label>Standing orders <small>(for every ${esc(base?.name ?? "copy")})</small></label>
         <textarea name="orders" rows="2" placeholder="e.g. Fights to the death. Protects the Tar Root.">${esc(orders)}</textarea>
@@ -2330,7 +2483,17 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
   }
 
   _replaceHTML(result, content) {
+    // Keep the cursor where it was: the window redraws after every step of a run
+    const active = content.contains?.(document.activeElement) ? document.activeElement : null;
+    const name = active?.name;
+    const [start, end] = [active?.selectionStart, active?.selectionEnd];
+    const scroll = content.scrollTop;
     content.innerHTML = result;
+    content.scrollTop = scroll;
+    if (!name) return;
+    const again = content.querySelector(`[name="${name}"]`);
+    again?.focus?.();
+    try { if (start != null) again?.setSelectionRange?.(start, end); } catch (e) { /* not a text field */ }
   }
 
   async _onRender() {
@@ -2340,13 +2503,19 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
       this.render(); // re-check whether Same plan still fits
     });
     el.querySelector("[name=turnNote]")?.addEventListener("input", (ev) => (this.turnNote = ev.target.value));
-    el.querySelector("[name=orders]")?.addEventListener("change", (ev) => {
+    // Unsaved typing is kept as a draft, so a redraw mid-run doesn't wipe it
+    el.querySelector("[name=orders]")?.addEventListener("input", (ev) => (this.drafts.orders = ev.target.value));
+    el.querySelector("[name=fightNotes]")?.addEventListener("input", (ev) => (this.drafts.fightNotes = ev.target.value));
+    el.querySelector("[name=orders]")?.addEventListener("change", async (ev) => {
       const base = baseActor(this.token);
-      if (base) Store.setOrders(base.id, ev.target.value);
+      if (base) await Store.setOrders(base.id, ev.target.value);
+      delete this.drafts.orders;
     });
-    el.querySelector("[name=fightNotes]")?.addEventListener("change", (ev) => {
-      if (this.combatId) Store.setNotes(this.combatId, ev.target.value);
+    el.querySelector("[name=fightNotes]")?.addEventListener("change", async (ev) => {
+      if (this.combatId) await Store.setNotes(this.combatId, ev.target.value);
+      delete this.drafts.fightNotes;
     });
+    el.querySelector("details.ma-notes")?.addEventListener("toggle", (ev) => (this.notesOpen = ev.target.open));
   }
 
   #planHTML(p, { forChat = false } = {}) {
@@ -2433,7 +2602,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
       return;
     }
     if (!game.settings.get(MODULE_ID, "apiKey")) {
-      this.results.set(this.turnKey, { error: "Add your Claude API key in Configure Settings → PF2e Monster Advisor." });
+      this.results.set(this.turnKey, { error: "Add your Claude API key in Configure Settings → PF2e Vizier." });
       return this.render();
     }
     await this.#saveInputs();
@@ -2512,6 +2681,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     if (!plan) return;
     await ChatMessage.create({
       speaker: { alias: "Monster Advisor" },
+      flags: VIZIER_FLAG,
       content: `<h3>${esc(this.token.name)}</h3>${this.#planHTML(plan, { forChat: true })}`,
       whisper: [game.user.id],
     });
@@ -2522,14 +2692,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     if (!plan || !this.token) return;
     let run = this.runs.get(this.turnKey);
     if (!run || run.state === "ready") {
-      run = new TurnRunner(this.token, plan, {
-        autoDamage: game.settings.get(MODULE_ID, "autoDamage"),
-        delayMs: actionDelayMs(),
-        reactionChecks: game.settings.get(MODULE_ID, "reactionChecks"),
-        announceReactions: game.settings.get(MODULE_ID, "announceReactions"),
-        promptPlayers: game.settings.get(MODULE_ID, "promptPlayers"),
-        autoContinueOnPass: game.settings.get(MODULE_ID, "autoContinueOnPass"),
-      });
+      run = new TurnRunner(this.token, plan, runnerSettings());
       this.runs.set(this.turnKey, run);
     }
     await run.run(() => this.render());
@@ -2557,6 +2720,7 @@ class MonsterAdvisor extends foundry.applications.api.ApplicationV2 {
     // Explicit speaker, so Foundry doesn't fall back to the selected token and reveal its name
     await ChatMessage.create({
       speaker: { alias: game.user.name, scene: null, actor: null, token: null },
+      flags: VIZIER_FLAG,
       content: `<p><em>${esc(plan.narration)}</em></p>`,
     });
   }
