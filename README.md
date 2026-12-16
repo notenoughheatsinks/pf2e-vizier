@@ -53,9 +53,21 @@ At a reaction check, each eligible PC's **logged-in owner** gets a pop-up on the
 - **PCs with no one logged in,** and NPC allies, stay with you. If one of them could react, the run waits for you even when every player passes.
 - **One reaction per round:** a PC who declares isn't asked again until their own turn starts. Everything resets when combat ends.
 
+### Reaction Used effect (new in 0.6)
+
+When a character declares a reaction, Vizier puts a **Reaction Used** effect on them (the PF2e reaction icon, shown on their token), so the whole table can see who has reacted. Vizier takes it off at the **start of that character's next turn**, and from everyone when the encounter ends.
+
+- **What counts as declaring:** answering a Vizier prompt, or posting one of their reaction cards to chat during an encounter (from the sheet or a macro). That catches reactions players use without being asked.
+- **Vizier respects it:** a character with the effect isn't checked or prompted until it comes off. Delete it by hand to give a reaction back.
+- **By hand:** the **Vizier: Toggle Reaction Used** macro marks or unmarks the selected tokens, monsters included. The effect is also in the **Vizier Effects** compendium, so you or your players can drag it onto a sheet.
+- Vizier removes the effect itself rather than using a PF2e duration, because a round-based duration would clear it a turn early or late depending on initiative order. It shows as "unlimited" on the sheet for that reason.
+- With two GMs logged in, only the active GM adds and removes it.
+
+Settings: **Mark used reactions with an effect** and **Count reaction cards posted in chat** (both on by default). Reactions noticed in chat are still counted with the effect switched off; there's just nothing on the token.
+
 Settings: **Ask players to declare reactions** and **Continue automatically when every player passes** (both on by default). The prompts use the module's own socket, so players need Vizier enabled too, which it is once it's active in the world.
 
-**Party Reactions** (the shield button in the window, or the compendium macro) lists every PC's reactions, their Trigger lines, and what Vizier thinks triggers them. Tick or untick triggers, or set a range, to correct it. Your corrections are saved privately and used from then on. Reactions are read from the sheets locally, so **reaction checks cost no Claude tokens**.
+**Party Reactions** (the shield button in the window, or the compendium macro) lists every PC's reactions, their Trigger lines, and what Vizier thinks triggers them. Tick or untick triggers, or set a range, to correct it. Your corrections are saved privately and used from then on. Each character is folded down to one line (click to open), and the list scrolls. Retired or dead PCs whose sheets you keep can be ignored from **Configure Settings → PF2e Vizier → Ignored characters**: they're left out of Party Reactions and never checked or prompted, and their corrections are kept if you bring them back. Reactions are read from the sheets locally, so **reaction checks cost no Claude tokens**.
 
 Settings: **Reaction checks** (on by default) and **Announce reaction checks in chat** (on by default). The chat line shows the monster's name only if its nameplate is visible to players.
 
@@ -71,6 +83,7 @@ For minions you don't need Claude for. The module includes a **Vizier Macros** c
 | **Vizier: Mob Turn (3 actions, end turn)** | Runs it, then advances the combat tracker. |
 | **Vizier: Open Advisor** | Opens the Monster Advisor window. |
 | **Vizier: Party Reactions** | Lists every PC's reactions and what triggers them; correct any Vizier got wrong. |
+| **Vizier: Toggle Reaction Used** | Marks the selected tokens as having used their reaction, or gives it back. Removed automatically at the start of each creature's next turn. |
 
 A mob turn uses the same runner as **Approve & run**, but it doesn't wait in a window. Reaction checks pop up a small dialog (Continue or Skip this action). If a target is down or out of reach, it picks another enemy in reach; if there's none, it skips the step. A recap of hits, misses and anything skipped is whispered to you when several creatures acted or something was skipped.
 
@@ -113,6 +126,8 @@ In settings you can switch to "Everything" to also send exact PC HP, AC, saves a
 - **Model**: Sonnet (recommended), Haiku (fastest and cheapest) or Opus (strongest). Sonnet 5.5 and Opus 5.5 don't accept a forced tool call, so Vizier asks them with `tool_choice: auto` and a strict tool schema instead; Haiku gets the forced call.
 - **What monsters know**: "observed" or "everything".
 - **Table guidance**: your house style, sent with every request.
+- **Mark used reactions with an effect** and **Count reaction cards posted in chat**: see Reaction Used effect above.
+- **Ignored characters**: a checklist of player characters for Vizier to leave out of reaction checks and Party Reactions (retired or dead PCs).
 - **Open on hostile NPC turns**, **Ask automatically on major changes** (off by default), **Roll damage automatically on hits** (on by default; skipped when PF2e Workbench auto-rolls Strike damage), **Pause between actions** (3 seconds by default) and **Include recent public chat**.
 
 ## Installing
@@ -134,9 +149,9 @@ A GitHub Actions workflow (`.github/workflows/release.yml`) builds and publishes
 
 ## Development
 
-Run the tests with `node tests/<name>.test.mjs` (api, executor, mob-routine, player-prompts, privacy-and-turns, reactions). They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
+Run the tests with `node tests/<name>.test.mjs` (api, executor, mob-routine, player-prompts, privacy-and-turns, reaction-effect, reactions). They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
 
-The macro compendium is built from the JSON files in `packs-src/` by `node tools/build-packs.mjs` (after `npm install --no-save @foundryvtt/foundryvtt-cli`). The release workflow does this automatically.
+The macro and effect compendiums are built from the JSON files in `packs-src/` by `node tools/build-packs.mjs` (after `npm install --no-save @foundryvtt/foundryvtt-cli`). The release workflow does this automatically.
 
 ## Known limits
 

@@ -163,6 +163,16 @@ Hooks.once("init", () => {
     hint: "If everyone asked clicks No reaction (and no PC without a logged-in player could react), the run carries on without waiting for you.",
     scope: "world", config: true, restricted: true, type: Boolean, default: true,
   });
+  reg("reactionEffect", {
+    name: "Mark used reactions with an effect",
+    hint: "When a character declares a reaction, put a Reaction Used effect on them so the whole table can see it. Vizier removes it at the start of their next turn, and when the encounter ends.",
+    scope: "world", config: true, restricted: true, type: Boolean, default: true,
+  });
+  reg("markReactionCards", {
+    name: "Count reaction cards posted in chat",
+    hint: "During an encounter, a player character who posts one of their reactions to chat (from their sheet, or a macro) is marked as having used their reaction, even if Vizier didn't ask.",
+    scope: "world", config: true, restricted: true, type: Boolean, default: true,
+  });
   reg("autoDamage", {
     name: "Roll damage automatically on hits",
     hint: "When you run a plan, Strikes that hit or crit roll their damage right away.",
@@ -172,6 +182,15 @@ Hooks.once("init", () => {
     name: "Include recent public chat",
     hint: "Lets the monster react to what just happened: up to 12 public messages from this scene since the encounter began. Whispers, blind rolls and GM rolls are never sent.",
     scope: "world", config: true, restricted: true, type: Boolean, default: true,
+  });
+
+  game.settings.registerMenu(MODULE_ID, "ignoredPCsMenu", {
+    name: "Ignored characters",
+    label: "Choose characters",
+    hint: "Retired, dead or out-of-campaign PCs whose sheets you keep. Vizier never checks or prompts reactions for them, and they're left out of Party Reactions.",
+    icon: "fa-solid fa-user-slash",
+    type: IgnoredCharactersConfig,
+    restricted: true,
   });
 
   game.keybindings.register(MODULE_ID, "open", {
@@ -191,6 +210,7 @@ Hooks.once("ready", () => {
     mobSetup: (token) => mobSetup(token),
     mobRun: (actions = null, options = {}) => mobRun(actions, options),
     reactions: () => reactionsPanel(),
+    toggleReactionUsed: (tokens) => toggleReactionUsed(tokens),
   };
 });
 
@@ -205,14 +225,36 @@ Hooks.on("renderSettingsConfig", (app, html) => {
 });
 
 // A new fight starts with everyone's reaction available
-Hooks.on("deleteCombat", () => reactionUsed.clear());
+Hooks.on("deleteCombat", async (combat) => {
+  reactionUsed.clear();
+  for (const c of combat?.combatants ?? []) await clearReactionUsed(c.actor);
+});
+
+// A reaction card posted during an encounter counts as using it
+Hooks.on("createChatMessage", (message) => {
+  if (!isActiveGM() || !game.settings.get(MODULE_ID, "markReactionCards")) return;
+  const combat = game.combat;
+  if (!combat?.started) return;
+  const item = message?.item;
+  if (item?.system?.actionType?.value !== "reaction") return;
+  const actor = item.actor ?? message.actor;
+  if (actor?.type !== "character") return;
+  if (!combat.combatants?.some?.((c) => c.actor === actor || c.actorId === actor.id)) return;
+  markReactionUsed(actor);
+});
+
+// Someone removed the effect by hand: their reaction is available again
+Hooks.on("deleteItem", (item) => {
+  if (isReactionEffect(item) && item.actor) reactionUsed.delete(item.actor.id);
+});
 
 Hooks.on("updateCombat", async (combat, changed) => {
   if (!game.user.isGM || !("turn" in changed || "round" in changed)) return;
 
   // A creature's reaction comes back at the start of its own turn
-  const startingActor = combat.combatant?.actorId;
-  if (startingActor) reactionUsed.delete(startingActor);
+  const startingId = combat.combatant?.actorId;
+  if (startingId) reactionUsed.delete(startingId);
+  await clearReactionUsed(combat.combatant?.actor ?? (startingId ? game.actors?.get?.(startingId) : null));
 
   // 1. Record the board as the previous creature's turn ends (forward moves only)
   const prev = combat.previous;
@@ -245,6 +287,7 @@ const Store = {
     w.combats ??= {};
     w.routines ??= {};
     w.reactions ??= {};
+    w.ignoredPCs ??= [];
     return w;
   },
   read() {
@@ -281,6 +324,8 @@ const Store = {
   setPlan: (combatId, tokenId, round, plan) =>
     Store.update((w) => { const c = Store.combat(w, combatId); c.plans[tokenId] = { round, plan }; c.touched = Date.now(); }),
   routine: (actorId) => (actorId ? Store.read().routines[actorId] ?? null : null),
+  ignoredPCs: () => Store.read().ignoredPCs ?? [],
+  setIgnoredPCs: (ids) => Store.update((w) => { w.ignoredPCs = [...new Set(ids)]; }),
   reactionOverrides: (actorId) => Store.read().reactions[actorId] ?? {},
   setReactionOverrides: (actorId, map) =>
     Store.update((w) => { if (map && Object.keys(map).length) w.reactions[actorId] = map; else delete w.reactions[actorId]; }),
@@ -977,10 +1022,11 @@ const championAura = (actor) => actor?.auras?.get?.("champions-aura")?.radius ??
  * @returns {{token, names: string[]}[]}
  */
 function reactionWatchers(monster, act) {
-  const party = relevantOthers(monster, game.combat).filter((t) => isPartySide(t) && !isDown(t.actor));
+  const ignored = new Set(Store.ignoredPCs());
+  const party = relevantOthers(monster, game.combat).filter((t) => isPartySide(t) && !isDown(t.actor) && !ignored.has(t.actor.id));
   const out = [];
   for (const pc of party) {
-    if (reactionUsed.has(pc.actor.id)) continue; // already reacted since its last turn
+    if (reactionSpent(pc.actor)) continue; // already reacted since its last turn
     const reach = pc.actor.getReach?.({ action: "attack" }) ?? 5;
     const toMonster = dist(pc, monster);
     const names = [];
@@ -1078,16 +1124,56 @@ async function announceReactionCheck(monster, act, hits) {
   });
 }
 
+/** Settings page: tick the player characters Vizier should ignore */
+class IgnoredCharactersConfig extends foundry.applications.api.ApplicationV2 {
+  static DEFAULT_OPTIONS = {
+    id: "pf2e-vizier-ignored-characters",
+    tag: "form",
+    classes: ["pf2e-monster-advisor"],
+    window: { title: "Vizier: Ignored characters", icon: "fa-solid fa-user-slash" },
+    position: { width: 420, height: "auto" },
+    form: { handler: IgnoredCharactersConfig.#onSubmit, closeOnSubmit: true },
+  };
+
+  async _renderHTML() {
+    const ignored = new Set(Store.ignoredPCs());
+    const pcs = game.actors
+      .filter((a) => a.type === "character" && a.hasPlayerOwner)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const rows = pcs.length
+      ? pcs.map((a) => `<label class="ma-cat ma-pc-row"><input type="checkbox" name="${esc(a.id)}" ${ignored.has(a.id) ? "checked" : ""}> ${esc(a.name)}</label>`).join("")
+      : `<p class="ma-hint">No player characters found.</p>`;
+    return `<p class="ma-hint">Ticked characters are never checked or prompted for reactions, and are left out of Party Reactions. Their sheets and any corrections are kept; untick to bring one back.</p>
+      <div class="ma-scroll">${rows}</div>
+      <footer class="ma-buttons"><button type="submit"><i class="fa-solid fa-floppy-disk"></i> Save</button></footer>`;
+  }
+
+  _replaceHTML(result, content) {
+    content.innerHTML = result;
+  }
+
+  static async #onSubmit(event, form, formData) {
+    const data = formData?.object ?? {};
+    await Store.setIgnoredPCs(Object.keys(data).filter((id) => data[id] === true));
+  }
+}
+
 /** GM reference: every PC's reactions, what Vizier thinks triggers them, and corrections */
 async function reactionsPanel() {
   if (!game.user.isGM) return;
   const actors = game.actors.filter((a) => a.type === "character" && a.hasPlayerOwner);
   if (!actors.length) return ui.notifications.warn("Vizier: no player characters found.");
+  const ignored = new Set(Store.ignoredPCs());
+  const active = actors.filter((a) => !ignored.has(a.id));
+  if (!active.length) return ui.notifications.warn("Vizier: every player character is ignored (Configure Settings → PF2e Vizier → Ignored characters).");
   let rows = "";
-  for (const a of actors) {
+  for (const a of active) {
     const list = reactionsOf(a);
     const aura = championAura(a);
-    rows += `<fieldset><legend>${esc(a.name)}${aura != null ? ` <small>(champion's aura ${aura} ft)</small>` : ""}</legend>`;
+    // One folded section per character, so a high-level party's list stays manageable
+    const edited = list.filter((r) => r.edited).length;
+    const summary = `${list.length} reaction${list.length === 1 ? "" : "s"}${edited ? `, ${edited} corrected` : ""}`;
+    rows += `<details class="ma-pc"><summary><b>${esc(a.name)}</b> <span class="ma-hint">${summary}${aura != null ? ` · champion's aura ${aura} ft` : ""}</span></summary>`;
     if (!list.length) rows += `<p class="ma-hint">No reactions on this sheet.</p>`;
     for (const r of list) {
       const boxes = Object.entries(REACTION_CATEGORIES)
@@ -1099,14 +1185,19 @@ async function reactionsPanel() {
         <div class="ma-hint">Trigger: ${esc(r.trigger || "(none found)")}</div>
         <div class="ma-cats">${boxes}</div>${range}</div>`;
     }
-    rows += `</fieldset>`;
+    rows += `</details>`;
   }
+  const hidden = ignored.size
+    ? ` ${actors.length - active.length} ignored character${actors.length - active.length === 1 ? " is" : "s are"} hidden (Configure Settings → PF2e Vizier → Ignored characters).`
+    : "";
   const { DialogV2 } = foundry.applications.api;
   const result = await DialogV2.wait({
     window: { title: "Vizier: Party Reactions", resizable: true },
-    position: { width: 620, height: 640 },
-    classes: ["pf2e-monster-advisor"],
-    content: `<p class="ma-hint">Vizier stops before any action that matches a ticked trigger. Untick everything for a reaction to ignore it. Saved privately in your browser.</p>${rows}`,
+    position: { width: 640, height: "auto" },
+    classes: ["pf2e-monster-advisor", "ma-reactions-panel"],
+    // The list scrolls on its own, so the Save/Cancel buttons stay in view
+    content: `<p class="ma-hint">Vizier stops before any action that matches a ticked trigger. Untick everything for a reaction to ignore it. Click a character to open their list. Saved privately in your browser.${hidden}</p>
+      <div class="ma-scroll">${rows}</div>`,
     buttons: [
       { action: "save", label: "Save", default: true, callback: (ev, btn) => formData(btn.form) },
       { action: "reset", label: "Reset all to detected" },
@@ -1117,6 +1208,8 @@ async function reactionsPanel() {
   if (!result || result === "cancel") return;
   for (const a of actors) {
     if (result === "reset") { await Store.setReactionOverrides(a.id, null); continue; }
+    // Ignored characters' reactions weren't shown, so keep whatever corrections they had
+    if (ignored.has(a.id)) continue;
     const map = {};
     for (const r of reactionsOf(a)) {
       const cats = Object.keys(REACTION_CATEGORIES).filter((c) => result[`${a.id}|${r.id}|${c}`]);
@@ -1138,6 +1231,106 @@ const SOCKET = `module.${MODULE_ID}`;
 
 /** PCs who've used their reaction since their last turn started (actor ids) */
 const reactionUsed = new Set();
+
+/* The Reaction Used effect: shows the table who has reacted. Vizier removes it at the
+   start of the character's next turn itself; PF2e's round-based durations would clear it
+   a turn early or late, depending on initiative order. */
+const REACTION_EFFECT_SLUG = "vizier-reaction-used";
+
+/** Data for the effect (the same effect ships in the Vizier Effects compendium) */
+function reactionEffectData() {
+  return {
+    type: "effect",
+    name: "Reaction Used",
+    img: "systems/pf2e/icons/actions/Reaction.webp",
+    system: {
+      slug: REACTION_EFFECT_SLUG,
+      description: {
+        value: "<p>This creature has used its reaction. It gets it back at the start of its next turn, when PF2e Vizier removes this effect.</p>",
+      },
+      duration: { value: -1, unit: "unlimited", expiry: null, sustained: false },
+      tokenIcon: { show: true },
+      rules: [],
+      traits: { value: [] },
+    },
+    flags: { [MODULE_ID]: { reactionUsed: true } },
+  };
+}
+
+const isReactionEffect = (item) =>
+  item?.type === "effect" && (item.slug ?? item.system?.slug) === REACTION_EFFECT_SLUG;
+const reactionEffectOf = (actor) => (actor?.itemTypes?.effect ?? []).find(isReactionEffect) ?? null;
+
+/** Has this creature used its reaction since its last turn started? (by Vizier, or the effect on its sheet) */
+const reactionSpent = (actor) => !!actor && (reactionUsed.has(actor.id) || !!reactionEffectOf(actor));
+
+/** Only one GM changes shared documents, so two GMs don't add the effect twice */
+function isActiveGM() {
+  if (!game.user.isGM) return false;
+  const active = game.users?.activeGM;
+  return !active || active.id === game.user.id;
+}
+
+/** The creature in this encounter with that actor id (the token's own actor if unlinked) */
+function combatActor(actorId) {
+  const c = game.combat?.combatants?.find?.((x) => x.actorId === actorId);
+  return c?.actor ?? game.actors?.get?.(actorId) ?? null;
+}
+
+const markingEffect = new Set();
+/**
+ * Note that a creature used its reaction, and put the effect on it.
+ * @param {boolean} [options.manual]  the GM asked: add the effect even if the setting is off
+ */
+async function markReactionUsed(actor, { manual = false } = {}) {
+  if (!actor) return;
+  reactionUsed.add(actor.id);
+  if (!(manual ? game.user.isGM : isActiveGM())) return;
+  if (!manual && !game.settings.get(MODULE_ID, "reactionEffect")) return;
+  const key = actor.uuid ?? actor.id;
+  // A declaration and its chat card arrive together: add the effect once
+  if (reactionEffectOf(actor) || markingEffect.has(key)) return;
+  markingEffect.add(key);
+  try {
+    await actor.createEmbeddedDocuments("Item", [reactionEffectData()]);
+  } catch (err) {
+    console.error(`${MODULE_ID} | couldn't add Reaction Used to ${actor.name}`, err);
+  } finally {
+    markingEffect.delete(key);
+  }
+}
+
+/** Give a creature its reaction back, and take the effect off */
+async function clearReactionUsed(actor, { manual = false } = {}) {
+  if (!actor) return;
+  reactionUsed.delete(actor.id);
+  if (!(manual ? game.user.isGM : isActiveGM())) return;
+  const effect = reactionEffectOf(actor);
+  if (!effect) return;
+  try {
+    await actor.deleteEmbeddedDocuments("Item", [effect.id]);
+  } catch (err) {
+    /* already removed by someone else */
+  }
+}
+
+/** GM macro: flip Reaction Used on the selected tokens */
+async function toggleReactionUsed(tokens = canvas.tokens?.controlled ?? []) {
+  if (!game.user.isGM) return;
+  const list = [...(tokens ?? [])].filter((t) => t?.actor);
+  if (!list.length) return ui.notifications.warn("Vizier: select the tokens to mark or unmark.");
+  const out = [];
+  for (const t of list) {
+    if (reactionSpent(t.actor)) {
+      await clearReactionUsed(t.actor, { manual: true });
+      out.push(`${t.name}: reaction available`);
+    } else {
+      await markReactionUsed(t.actor, { manual: true });
+      out.push(`${t.name}: reaction used`);
+    }
+  }
+  ui.notifications.info(`Vizier: ${out.join("; ")}.`);
+}
 
 /** The GM's side: open prompts and the answers coming back */
 const ReactionPrompts = {
@@ -1180,6 +1373,7 @@ const ReactionPrompts = {
     prompt.answers.set(msg.actorId, declared);
     if (declared) {
       reactionUsed.add(msg.actorId);
+      markReactionUsed(combatActor(msg.actorId));
       ui.notifications.info(`${ask.actorName} declares ${declared}!`);
     }
     // Close the same question on any other screen that owns this PC
