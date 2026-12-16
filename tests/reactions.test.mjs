@@ -44,7 +44,7 @@ const demon = tok("g", "Demon", gActor, -1, 20);
 globalThis.canvas = { scene:{ id:"s" }, tokens:{ placeables:[champ, kyra, rogue, demon], controlled:[], get:(id)=>[champ,kyra,rogue,demon].find(t=>t.id===id),
   setTargets(ids){ userTarget = ids.length ? this.get(ids[0]) : null; } }, grid:{ measurePath:()=>({ distance:0 }) } };
 
-const src = readFileSync(ADVISOR, "utf8") + "\nexport { detectReaction, triggerText, reactionsOf, reactionWatchers, describeAct, TurnRunner, Store, reactionsPanel };";
+const src = readFileSync(ADVISOR, "utf8") + "\nexport { detectReaction, triggerText, reactionsOf, reactionWatchers, describeAct, TurnRunner, Store, reactionsPanel, IgnoredCharactersConfig };";
 const TMP = join(tmpdir(), "advisor_reactions_test.mjs"); writeFileSync(TMP, src);
 const m = await import(pathToFileURL(TMP).href);
 let ok = true; const check = (label, cond) => { console.log(`${cond ? "PASS" : "FAIL"} ${label}`); ok &&= !!cond; };
@@ -146,39 +146,38 @@ await m.reactionsPanel();
 check("saving still works with sections folded (only the change is stored)", JSON.stringify(Object.keys(m.Store.reactionOverrides("k"))) === '["x0"]');
 await m.Store.setReactionOverrides("k", null);
 
-console.log("== Ignoring characters (dead or retired sheets) ==");
-// What the browser would submit for the panel as drawn: ticked boxes and range values
+console.log("== Ignoring characters (from module settings) ==");
 const formFrom = (html) => {
   const out = {};
   for (const [, name] of html.matchAll(/<input type="checkbox" name="([^"]+)" checked/g)) out[name] = true;
   for (const [, name, value] of html.matchAll(/<input type="number" name="([^"]+)" value="([^"]*)"/g)) out[name] = value;
   return out;
 };
-answer = "cancel";
-await m.reactionsPanel();
-check("every character has an Ignore box", ["c", "k", "r"].every((id) => panelOpts.content.includes(`name="ignore|${id}"`)));
+const settingsPage = new m.IgnoredCharactersConfig();
+let page = await settingsPage._renderHTML();
+check("settings page lists every player character with a box", ["c", "k", "r"].every((id) => page.includes(`name="${id}"`)));
 await m.Store.setReactionOverrides("r", { re: { cats: ["provoke"], range: 10 } }); // a correction we expect to survive
-answer = "cancel"; await m.reactionsPanel();
-answer = { ...formFrom(panelOpts.content), "ignore|r": true };
-await m.reactionsPanel();
-check("ticking Ignore saves it", JSON.stringify(m.Store.ignoredPCs()) === '["r"]');
+const submit = m.IgnoredCharactersConfig.DEFAULT_OPTIONS.form.handler;
+await submit.call(settingsPage, null, null, { object: { c: false, k: false, r: true } });
+check("ticking a character in settings saves it", JSON.stringify(m.Store.ignoredPCs()) === '["r"]');
+page = await settingsPage._renderHTML();
+check("the settings page shows it ticked next time", page.includes('name="r" checked'));
 answer = "cancel";
 await m.reactionsPanel();
-check("ignored characters move to one folded group at the bottom", panelOpts.content.includes("Ignored characters") && !panelOpts.content.includes("<b>Merisiel</b> <span"));
+check("Party Reactions leaves the ignored character out entirely", !panelOpts.content.includes("Merisiel") && (panelOpts.content.match(/<details class="ma-pc">/g) ?? []).length === 2);
+check("…with no ignore boxes or extra groups, just a note at the top", !panelOpts.content.includes("ignore|") && !panelOpts.content.includes("Ignored characters</b>") && panelOpts.content.includes("1 ignored character is hidden"));
 rogue.center.x = 20;
 const drinkAct = m.describeAct({ kind:"ability" }, { system:{ traits:{ value:["manipulate"] }, description:{ value:"" } } }, null);
 check("an ignored character is never checked, even with its token in reach", !names(m.reactionWatchers(demon, drinkAct)).includes("Merisiel"));
-answer = "cancel"; await m.reactionsPanel();
 answer = formFrom(panelOpts.content);
-delete answer["ignore|r"]; // untick Merisiel in the Ignored group
+await m.reactionsPanel(); // saving Party Reactions while Merisiel is hidden
+check("saving Party Reactions doesn't touch an ignored character's corrections", m.Store.reactionOverrides("r").re?.range === 10);
+await submit.call(settingsPage, null, null, { object: { c: false, k: false, r: false } });
+check("unticking in settings brings them back, corrections intact", m.Store.ignoredPCs().length === 0 && names(m.reactionWatchers(demon, drinkAct)).includes("Merisiel") && m.Store.reactionOverrides("r").re?.range === 10);
+answer = "cancel";
 await m.reactionsPanel();
-check("unticking brings them back", m.Store.ignoredPCs().length === 0 && names(m.reactionWatchers(demon, drinkAct)).includes("Merisiel"));
-check("their earlier corrections were kept while ignored", m.Store.reactionOverrides("r").re?.range === 10);
-answer = "reset";
-await m.Store.setIgnoredPCs(["r"]);
-await m.reactionsPanel();
-check("Reset all to detected keeps the ignore list", JSON.stringify(m.Store.ignoredPCs()) === '["r"]');
-await m.Store.setIgnoredPCs([]); rogue.center.x = 200;
+check("with nothing ignored, no note", !panelOpts.content.includes("hidden ("));
+await m.Store.setReactionOverrides("r", null); rogue.center.x = 200;
 
 console.log(ok ? "\nALL PASS" : "\nSOME FAILED");
 if (!ok) process.exitCode = 1;

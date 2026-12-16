@@ -174,6 +174,15 @@ Hooks.once("init", () => {
     scope: "world", config: true, restricted: true, type: Boolean, default: true,
   });
 
+  game.settings.registerMenu(MODULE_ID, "ignoredPCsMenu", {
+    name: "Ignored characters",
+    label: "Choose characters",
+    hint: "Retired, dead or out-of-campaign PCs whose sheets you keep. Vizier never checks or prompts reactions for them, and they're left out of Party Reactions.",
+    icon: "fa-solid fa-user-slash",
+    type: IgnoredCharactersConfig,
+    restricted: true,
+  });
+
   game.keybindings.register(MODULE_ID, "open", {
     name: "Open Monster Advisor",
     editable: [{ key: "KeyM", modifiers: ["Alt"] }],
@@ -1082,6 +1091,40 @@ async function announceReactionCheck(monster, act, hits) {
   });
 }
 
+/** Settings page: tick the player characters Vizier should ignore */
+class IgnoredCharactersConfig extends foundry.applications.api.ApplicationV2 {
+  static DEFAULT_OPTIONS = {
+    id: "pf2e-vizier-ignored-characters",
+    tag: "form",
+    classes: ["pf2e-monster-advisor"],
+    window: { title: "Vizier: Ignored characters", icon: "fa-solid fa-user-slash" },
+    position: { width: 420, height: "auto" },
+    form: { handler: IgnoredCharactersConfig.#onSubmit, closeOnSubmit: true },
+  };
+
+  async _renderHTML() {
+    const ignored = new Set(Store.ignoredPCs());
+    const pcs = game.actors
+      .filter((a) => a.type === "character" && a.hasPlayerOwner)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const rows = pcs.length
+      ? pcs.map((a) => `<label class="ma-cat ma-pc-row"><input type="checkbox" name="${esc(a.id)}" ${ignored.has(a.id) ? "checked" : ""}> ${esc(a.name)}</label>`).join("")
+      : `<p class="ma-hint">No player characters found.</p>`;
+    return `<p class="ma-hint">Ticked characters are never checked or prompted for reactions, and are left out of Party Reactions. Their sheets and any corrections are kept; untick to bring one back.</p>
+      <div class="ma-scroll">${rows}</div>
+      <footer class="ma-buttons"><button type="submit"><i class="fa-solid fa-floppy-disk"></i> Save</button></footer>`;
+  }
+
+  _replaceHTML(result, content) {
+    content.innerHTML = result;
+  }
+
+  static async #onSubmit(event, form, formData) {
+    const data = formData?.object ?? {};
+    await Store.setIgnoredPCs(Object.keys(data).filter((id) => data[id] === true));
+  }
+}
+
 /** GM reference: every PC's reactions, what Vizier thinks triggers them, and corrections */
 async function reactionsPanel() {
   if (!game.user.isGM) return;
@@ -1089,7 +1132,7 @@ async function reactionsPanel() {
   if (!actors.length) return ui.notifications.warn("Vizier: no player characters found.");
   const ignored = new Set(Store.ignoredPCs());
   const active = actors.filter((a) => !ignored.has(a.id));
-  const benched = actors.filter((a) => ignored.has(a.id));
+  if (!active.length) return ui.notifications.warn("Vizier: every player character is ignored (Configure Settings → PF2e Vizier → Ignored characters).");
   let rows = "";
   for (const a of active) {
     const list = reactionsOf(a);
@@ -1097,8 +1140,7 @@ async function reactionsPanel() {
     // One folded section per character, so a high-level party's list stays manageable
     const edited = list.filter((r) => r.edited).length;
     const summary = `${list.length} reaction${list.length === 1 ? "" : "s"}${edited ? `, ${edited} corrected` : ""}`;
-    rows += `<details class="ma-pc"><summary><b>${esc(a.name)}</b> <span class="ma-hint">${summary}${aura != null ? ` · champion's aura ${aura} ft` : ""}</span></summary>
-      <label class="ma-cat ma-ignore"><input type="checkbox" name="ignore|${a.id}"> Ignore this character (retired, dead, not in this campaign)</label>`;
+    rows += `<details class="ma-pc"><summary><b>${esc(a.name)}</b> <span class="ma-hint">${summary}${aura != null ? ` · champion's aura ${aura} ft` : ""}</span></summary>`;
     if (!list.length) rows += `<p class="ma-hint">No reactions on this sheet.</p>`;
     for (const r of list) {
       const boxes = Object.entries(REACTION_CATEGORIES)
@@ -1112,18 +1154,16 @@ async function reactionsPanel() {
     }
     rows += `</details>`;
   }
-  if (benched.length) {
-    rows += `<details class="ma-pc ma-ignored"><summary><b>Ignored characters</b> <span class="ma-hint">${benched.length}: never checked or prompted. Untick to bring one back.</span></summary>`
-      + benched.map((a) => `<label class="ma-cat"><input type="checkbox" name="ignore|${a.id}" checked> ${esc(a.name)}</label>`).join("")
-      + `</details>`;
-  }
+  const hidden = ignored.size
+    ? ` ${actors.length - active.length} ignored character${actors.length - active.length === 1 ? " is" : "s are"} hidden (Configure Settings → PF2e Vizier → Ignored characters).`
+    : "";
   const { DialogV2 } = foundry.applications.api;
   const result = await DialogV2.wait({
     window: { title: "Vizier: Party Reactions", resizable: true },
     position: { width: 640, height: "auto" },
     classes: ["pf2e-monster-advisor", "ma-reactions-panel"],
     // The list scrolls on its own, so the Save/Cancel buttons stay in view
-    content: `<p class="ma-hint">Vizier stops before any action that matches a ticked trigger. Untick everything for a reaction to ignore it. Click a character to open their list. Saved privately in your browser.</p>
+    content: `<p class="ma-hint">Vizier stops before any action that matches a ticked trigger. Untick everything for a reaction to ignore it. Click a character to open their list. Saved privately in your browser.${hidden}</p>
       <div class="ma-scroll">${rows}</div>`,
     buttons: [
       { action: "save", label: "Save", default: true, callback: (ev, btn) => formData(btn.form) },
@@ -1133,7 +1173,6 @@ async function reactionsPanel() {
     rejectClose: false,
   });
   if (!result || result === "cancel") return;
-  if (result !== "reset") await Store.setIgnoredPCs(actors.filter((a) => result[`ignore|${a.id}`]).map((a) => a.id));
   for (const a of actors) {
     if (result === "reset") { await Store.setReactionOverrides(a.id, null); continue; }
     // Ignored characters' reactions weren't shown, so keep whatever corrections they had

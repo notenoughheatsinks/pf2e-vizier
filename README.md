@@ -55,7 +55,7 @@ At a reaction check, each eligible PC's **logged-in owner** gets a pop-up on the
 
 Settings: **Ask players to declare reactions** and **Continue automatically when every player passes** (both on by default). The prompts use the module's own socket, so players need Vizier enabled too, which it is once it's active in the world.
 
-**Party Reactions** (the shield button in the window, or the compendium macro) lists every PC's reactions, their Trigger lines, and what Vizier thinks triggers them. Tick or untick triggers, or set a range, to correct it. Your corrections are saved privately and used from then on. Each character is folded down to one line (click to open), and the list scrolls. Tick **Ignore this character** for retired or dead PCs whose sheets you keep: they move to an **Ignored characters** group at the bottom and are never checked or prompted. Untick there to bring one back; their corrections are kept. Reactions are read from the sheets locally, so **reaction checks cost no Claude tokens**.
+**Party Reactions** (the shield button in the window, or the compendium macro) lists every PC's reactions, their Trigger lines, and what Vizier thinks triggers them. Tick or untick triggers, or set a range, to correct it. Your corrections are saved privately and used from then on. Each character is folded down to one line (click to open), and the list scrolls. Retired or dead PCs whose sheets you keep can be ignored from **Configure Settings → PF2e Vizier → Ignored characters**: they're left out of Party Reactions and never checked or prompted, and their corrections are kept if you bring them back. Reactions are read from the sheets locally, so **reaction checks cost no Claude tokens**.
 
 Settings: **Reaction checks** (on by default) and **Announce reaction checks in chat** (on by default). The chat line shows the monster's name only if its nameplate is visible to players.
 
@@ -113,6 +113,7 @@ In settings you can switch to "Everything" to also send exact PC HP, AC, saves a
 - **Model**: Sonnet (recommended), Haiku (fastest and cheapest) or Opus (strongest). Sonnet 5.5 and Opus 5.5 don't accept a forced tool call, so Vizier asks them with `tool_choice: auto` and a strict tool schema instead; Haiku gets the forced call.
 - **What monsters know**: "observed" or "everything".
 - **Table guidance**: your house style, sent with every request.
+- **Ignored characters**: a checklist of player characters for Vizier to leave out of reaction checks and Party Reactions (retired or dead PCs).
 - **Open on hostile NPC turns**, **Ask automatically on major changes** (off by default), **Roll damage automatically on hits** (on by default; skipped when PF2e Workbench auto-rolls Strike damage), **Pause between actions** (3 seconds by default) and **Include recent public chat**.
 
 ## Installing
