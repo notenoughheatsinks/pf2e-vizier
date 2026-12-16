@@ -7,7 +7,7 @@ A GM-only window for Foundry VTT (v13–v14, PF2e) that asks Claude to suggest a
 - Opens automatically when a hostile NPC's turn starts. You can also press **Alt+M**, or run `game.monsterAdvisor.open()` in a macro.
 - Saves a snapshot of the board when each monster's turn **ends**, whether or not you asked Claude for that turn. On the monster's next turn, the window shows **what changed since then**: damage, conditions, PCs who moved, entered or left its reach, dropped, or vanished from sight. Important changes are flagged.
 - **Same plan** reuses last turn's plan with no Claude call. It's turned off, with the reason shown, when something important changed, the action count is different, or a PC that plan targeted is down or gone.
-- **Ask Claude** sends the creature's real options, what it can perceive, your notes, last turn's plan and the list of changes. Claude replies with a numbered plan, a reaction to hold, its reasoning, an alternative, a morale state and a line of narration. Every field is checked before it's shown, and the window warns you if the plan uses more actions than the creature has.
+- **Ask Claude** sends the creature's real options, what it can perceive, your notes, last turn's plan and the list of changes. Claude replies with a numbered plan, a reaction to hold, its reasoning, an alternative, a morale state and a line of narration. Every field is checked before it's shown, and the window warns you if the plan uses more actions than the creature has. If the API is overloaded or rate-limited, Vizier tries once more; a request that hasn't answered in 2 minutes gives up with a message instead of spinning forever.
 - **Whisper to me** posts the plan to you only. **Post narration** posts the narration publicly, under your name, so a monster's name the players don't know yet isn't revealed.
 - If you switch to another creature while Claude is thinking, the reply is still filed under the creature that asked, and you get a notice when it's ready.
 
@@ -41,7 +41,7 @@ When a run or mob turn reaches an action a PC could react to, Vizier **stops and
 - **Moving or manipulating nearby, or a ranged attack:** Reactive Strike, checked against that PC's reach.
 - **Spellcasting** and **saving throws** nearby.
 
-Demoralize, Feint and other non-attacks don't set off reactions that need an attack. Movement is already a by-hand step, so its pause just lists who can react.
+Demoralize, Feint and other non-attacks don't set off reactions that need an attack. Movement is already a by-hand step: its pause lists who can react and asks their players, but it never carries on by itself, since you still move the token.
 
 ### Players declare their own reactions (new in 0.5)
 
@@ -52,6 +52,7 @@ At a reaction check, each eligible PC's **logged-in owner** gets a pop-up on the
 - **You can always Continue** without waiting for anyone, and that closes the players' pop-ups.
 - **PCs with no one logged in,** and NPC allies, stay with you. If one of them could react, the run waits for you even when every player passes.
 - **One reaction per round:** a PC who declares isn't asked again until their own turn starts. Everything resets when combat ends.
+- **The turn moves on:** if you advance the combat tracker while a run is waiting (or mid-run), the run stops and any open prompts close, so a late answer can't make the creature act after its turn.
 
 ### Reaction Used effect (new in 0.6)
 
@@ -85,7 +86,7 @@ For minions you don't need Claude for. The module includes a **Vizier Macros** c
 | **Vizier: Party Reactions** | Lists every PC's reactions and what triggers them; correct any Vizier got wrong. |
 | **Vizier: Toggle Reaction Used** | Marks the selected tokens as having used their reaction, or gives it back. Removed automatically at the start of each creature's next turn. |
 
-A mob turn uses the same runner as **Approve & run**, but it doesn't wait in a window. Reaction checks pop up a small dialog (Continue or Skip this action). If a target is down or out of reach, it picks another enemy in reach; if there's none, it skips the step. A recap of hits, misses and anything skipped is whispered to you when several creatures acted or something was skipped.
+A mob turn uses the same runner as **Approve & run**, but it doesn't wait in a window. Each creature spends at most its own actions, so a slowed or stunned copy does less than the rest (the recap says why). Reaction checks pop up a small dialog (Continue or Skip this action). If a target is down or out of reach, it picks another enemy in reach; if there's none, it skips the step. A recap of hits, misses and anything skipped is whispered to you when several creatures acted or something was skipped.
 
 From a macro or the console: `game.monsterAdvisor.mobSetup()`, `game.monsterAdvisor.mobRun(actions, { endTurn })`.
 
@@ -149,7 +150,7 @@ A GitHub Actions workflow (`.github/workflows/release.yml`) builds and publishes
 
 ## Development
 
-Run the tests with `node tests/<name>.test.mjs` (api, executor, mob-routine, player-prompts, privacy-and-turns, reaction-effect, reactions). They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
+Run the tests with `node tests/<name>.test.mjs` (api, executor, mob-routine, player-prompts, privacy-and-turns, reaction-effect, reactions, review-fixes). They load the module with mocked Foundry and PF2e objects. The **Tests** workflow runs them on every push.
 
 The macro and effect compendiums are built from the JSON files in `packs-src/` by `node tools/build-packs.mjs` (after `npm install --no-save @foundryvtt/foundryvtt-cli`). The release workflow does this automatically.
 
